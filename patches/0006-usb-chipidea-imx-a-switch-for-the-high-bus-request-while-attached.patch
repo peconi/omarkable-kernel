@@ -1,0 +1,136 @@
+From: omarkable contributors <59170+peconi@users.noreply.github.com>
+Subject: [PATCH 6/6] usb: chipidea: imx: a switch for the high bus request while attached
+
+NXP's glue requests the high bus set point at probe and on every exit from
+low-power mode and releases it only on entry, so the bus stays at 3000 MT/s
+for as long as a cable to a computer or a charger is in. On the reMarkable
+Paper Pro this is the only request held while the tablet is idle: with the
+USB data role switched off the bus reached its low set point within seconds
+and the charger input fell from 2058 to 1592 mW (same screen, front light,
+profile and minute). USB 2.0 needs at most 60 MB/s, which the low set point
+still carries several times over.
+
+With CONFIG_IMX8M_BUSFREQ_OMARKABLE the glue gets a module parameter,
+busfreq_high, default on (the stock behaviour). Off, an active controller
+no longer holds the bus; the change takes effect the next time the
+controller leaves low-power mode (an attach or a role change). Each
+instance remembers whether it holds a request, so the release always
+matches its request whatever the parameter does in between.
+
+SPDX-License-Identifier: GPL-2.0-only
+---
+--- a/drivers/soc/imx/Kconfig
++++ b/drivers/soc/imx/Kconfig
+@@ -27,7 +27,9 @@
+ 	  lists the current requests per device, serialises the "enable"
+ 	  switch with the driver's own lock, and raises the bus for about a
+ 	  second on user input (module parameter input_boost, on by default).
+-	  Without this option the driver is compiled exactly as before.
++	  It also gives the i.MX USB glue a switch (ci_hdrc_imx.busfreq_high,
++	  on by default as stock) to stop holding the bus high while a cable
++	  is in. Without this option both drivers behave exactly as before.
+ 
+ config IMX8M_PM_DOMAINS
+ 	tristate "i.MX8M PM domains"
+--- a/drivers/usb/chipidea/ci_hdrc_imx.c
++++ b/drivers/usb/chipidea/ci_hdrc_imx.c
+@@ -116,8 +116,54 @@
+ 	/* --------------------------------- */
+ 	struct pm_qos_request pm_qos_req;
+ 	const struct ci_hdrc_imx_platform_flag *plat_data;
++#ifdef CONFIG_IMX8M_BUSFREQ_OMARKABLE
++	bool holds_busfreq;
++#endif
+ };
++
++#ifdef CONFIG_IMX8M_BUSFREQ_OMARKABLE
++/*
++ * omarkable: whether an active controller keeps the DDR bus at its high set
++ * point. NXP's glue holds a high request for as long as the controller is
++ * not in low-power mode, which is the whole time a cable to a computer or a
++ * charger is in. USB 2.0 needs at most 60 MB/s, which the low set point still
++ * carries several times over (device-mode bulk transfers are flow controlled
++ * by the controller). Default on: the stock behaviour. Changing it takes
++ * effect the next time the controller leaves low-power mode (the next
++ * attach, or a role change).
++ */
++static bool busfreq_high = true;
++module_param(busfreq_high, bool, 0644);
++MODULE_PARM_DESC(busfreq_high,
++		 "hold the DDR bus high while the controller is active (default: on, as stock)");
++
++static void imx_busfreq_get(struct device *dev, struct ci_hdrc_imx_data *data)
++{
++	if (!busfreq_high || data->holds_busfreq)
++		return;
++	request_bus_freq_dbg(dev, BUS_FREQ_HIGH);
++	data->holds_busfreq = true;
++}
++
++static void imx_busfreq_put(struct device *dev, struct ci_hdrc_imx_data *data)
++{
++	if (!data->holds_busfreq)
++		return;
++	release_bus_freq_dbg(dev, BUS_FREQ_HIGH);
++	data->holds_busfreq = false;
++}
++#else
++static void imx_busfreq_get(struct device *dev, struct ci_hdrc_imx_data *data)
++{
++	request_bus_freq_dbg(dev, BUS_FREQ_HIGH);
++}
+ 
++static void imx_busfreq_put(struct device *dev, struct ci_hdrc_imx_data *data)
++{
++	release_bus_freq_dbg(dev, BUS_FREQ_HIGH);
++}
++#endif
++
+ /* Common functions shared by usbmisc drivers */
+ 
+ static struct imx_usbmisc_data *usbmisc_get_init_data(struct device *dev)
+@@ -473,7 +519,7 @@
+ 	if (pdata.flags & CI_HDRC_PMQOS)
+ 		cpu_latency_qos_add_request(&data->pm_qos_req, 0);
+ 
+-	request_bus_freq_dbg(dev, BUS_FREQ_HIGH);
++	imx_busfreq_get(dev, data);
+ 	ret = imx_get_clks(dev);
+ 	if (ret)
+ 		goto qos_remove_request;
+@@ -587,7 +633,7 @@
+ err_wakeup_clk:
+ 	imx_disable_unprepare_clks(dev);
+ qos_remove_request:
+-	release_bus_freq(BUS_FREQ_HIGH);
++	imx_busfreq_put(dev, data);
+ 	if (pdata.flags & CI_HDRC_PMQOS)
+ 		cpu_latency_qos_remove_request(&data->pm_qos_req);
+ 	data->ci_pdev = NULL;
+@@ -613,7 +659,7 @@
+ 	if (data->ci_pdev) {
+ 		imx_disable_unprepare_clks(&pdev->dev);
+ 		clk_disable_unprepare(data->clk_wakeup);
+-		release_bus_freq_dbg(&pdev->dev, BUS_FREQ_HIGH);
++		imx_busfreq_put(&pdev->dev, data);
+ 		if (data->plat_data->flags & CI_HDRC_PMQOS)
+ 			cpu_latency_qos_remove_request(&data->pm_qos_req);
+ 	}
+@@ -638,7 +684,7 @@
+ 	}
+ 
+ 	imx_disable_unprepare_clks(dev);
+-	release_bus_freq_dbg(dev, BUS_FREQ_HIGH);
++	imx_busfreq_put(dev, data);
+ 	if (data->plat_data->flags & CI_HDRC_PMQOS)
+ 		cpu_latency_qos_remove_request(&data->pm_qos_req);
+ 
+@@ -661,7 +707,7 @@
+ 	if (data->plat_data->flags & CI_HDRC_PMQOS)
+ 		cpu_latency_qos_add_request(&data->pm_qos_req, 0);
+ 
+-	request_bus_freq_dbg(dev, BUS_FREQ_HIGH);
++	imx_busfreq_get(dev, data);
+ 	ret = imx_prepare_enable_clks(dev);
+ 	if (ret)
+ 		return ret;

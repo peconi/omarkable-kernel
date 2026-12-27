@@ -1,0 +1,194 @@
+From: omarkable contributors <59170+peconi@users.noreply.github.com>
+Subject: [PATCH 5/6] soc: imx: busfreq-imx8mq: raise the bus on user input
+
+At the low set point memory is about 17 times slower (an 8 MiB memset loop
+measured 300 MB/s against 5.5 GB/s on the tablet), and the display path
+raises the bus only when the panel update starts, after the compositor has
+already redrawn and copied the frame at the low speed. reMarkable's drivers
+work around this for the pen and the e-paper power IC with a request
+followed at once by a release, which keeps the bus high until busfreq's
+lazy reduce one second later (elants_spi on pen contact and runtime resume,
+g2194 on vpdd_length). Keyboards (the Type Folio through rm_hwmon, Bluetooth
+and USB keyboards) and touch without the pen get no such boost.
+
+With CONFIG_IMX8M_BUSFREQ_OMARKABLE, busfreq registers an input handler for
+every device that reports keys, buttons, absolute axes or relative motion
+and gives the same one-second boost from a work item (the input core calls
+handlers in atomic context, and a request sleeps on the DRAM regulator), at
+most once per 100 ms. The module parameter input_boost (default on) turns
+it off at run time; input_boosts counts the boosts.
+
+SPDX-License-Identifier: GPL-2.0-only
+---
+--- a/drivers/soc/imx/Kconfig
++++ b/drivers/soc/imx/Kconfig
+@@ -24,9 +24,10 @@
+ 	default n
+ 	help
+ 	  Adds a read-only "holders" file next to busfreq's time_in_mode that
+-	  lists the current requests per device, and serialises the "enable"
+-	  switch with the driver's own lock. Without this option the driver
+-	  is compiled exactly as before.
++	  lists the current requests per device, serialises the "enable"
++	  switch with the driver's own lock, and raises the bus for about a
++	  second on user input (module parameter input_boost, on by default).
++	  Without this option the driver is compiled exactly as before.
+ 
+ config IMX8M_PM_DOMAINS
+ 	tristate "i.MX8M PM domains"
+--- a/drivers/soc/imx/busfreq-imx8mq.c
++++ b/drivers/soc/imx/busfreq-imx8mq.c
+@@ -34,6 +34,10 @@
+ #include <linux/smp.h>
+ #include <linux/suspend.h>
+ #include <linux/sys_soc.h>
++#ifdef CONFIG_IMX8M_BUSFREQ_OMARKABLE
++#include <linux/input.h>
++#include <linux/workqueue.h>
++#endif
+ 
+ #define FSL_SIP_DDR_DVFS                0xc2000004
+ 
+@@ -579,7 +583,123 @@
+ 	release_bus_freq(mode);
+ }
+ EXPORT_SYMBOL(release_bus_freq_dbg);
++
++#ifdef CONFIG_IMX8M_BUSFREQ_OMARKABLE
++/*
++ * omarkable: raise the bus on user input. At the low set point (100 MT/s)
++ * memory is more than ten times slower, so the first redraw after a key, a
++ * tap or a pen stroke would wait for the display controller to raise the bus
++ * only once the panel update starts. reMarkable's drivers already boost on
++ * pen contact (elants_spi) and on e-paper power-up (g2194) with a request
++ * followed at once by a release, which keeps the bus high until the lazy
++ * reduce one second later; this does the same for every input device that
++ * reports keys, buttons, axes or relative motion (the Type Folio, Bluetooth
++ * and USB keyboards and mice, the touch screen, the pen, the power key), at
++ * most once per INPUT_BOOST_INTERVAL_MS. The input core calls the handler in
++ * atomic context, so the request runs from a work item.
++ */
++#define INPUT_BOOST_INTERVAL_MS	100
++
++static bool input_boost = true;
++module_param(input_boost, bool, 0644);
++MODULE_PARM_DESC(input_boost, "raise the bus for about a second on user input");
++
++static unsigned long input_boost_last;
++static unsigned long input_boost_count;
++
++static void busfreq_input_boost_fn(struct work_struct *work)
++{
++	request_bus_freq_dbg(busfreq_dev, BUS_FREQ_HIGH);
++	release_bus_freq_dbg(busfreq_dev, BUS_FREQ_HIGH);
++	input_boost_count++;
++}
++static DECLARE_WORK(busfreq_input_boost_work, busfreq_input_boost_fn);
+ 
++static void busfreq_input_event(struct input_handle *handle, unsigned int type,
++				unsigned int code, int value)
++{
++	unsigned long now = jiffies;
++
++	if (!input_boost || (type != EV_KEY && type != EV_ABS && type != EV_REL))
++		return;
++	if (time_before(now, READ_ONCE(input_boost_last) +
++				msecs_to_jiffies(INPUT_BOOST_INTERVAL_MS)))
++		return;
++	WRITE_ONCE(input_boost_last, now);
++	queue_work(system_highpri_wq, &busfreq_input_boost_work);
++}
++
++static int busfreq_input_connect(struct input_handler *handler,
++				 struct input_dev *dev,
++				 const struct input_device_id *id)
++{
++	struct input_handle *handle;
++	int error;
++
++	handle = kzalloc(sizeof(*handle), GFP_KERNEL);
++	if (!handle)
++		return -ENOMEM;
++
++	handle->dev = dev;
++	handle->handler = handler;
++	handle->name = "busfreq";
++
++	error = input_register_handle(handle);
++	if (error)
++		goto err_free;
++
++	error = input_open_device(handle);
++	if (error)
++		goto err_unregister;
++
++	return 0;
++
++err_unregister:
++	input_unregister_handle(handle);
++err_free:
++	kfree(handle);
++	return error;
++}
++
++static void busfreq_input_disconnect(struct input_handle *handle)
++{
++	input_close_device(handle);
++	input_unregister_handle(handle);
++	kfree(handle);
++}
++
++static const struct input_device_id busfreq_input_ids[] = {
++	{
++		.flags = INPUT_DEVICE_ID_MATCH_EVBIT,
++		.evbit = { BIT_MASK(EV_KEY) },
++	},
++	{
++		.flags = INPUT_DEVICE_ID_MATCH_EVBIT,
++		.evbit = { BIT_MASK(EV_ABS) },
++	},
++	{
++		.flags = INPUT_DEVICE_ID_MATCH_EVBIT,
++		.evbit = { BIT_MASK(EV_REL) },
++	},
++	{ },
++};
++
++static struct input_handler busfreq_input_handler = {
++	.event		= busfreq_input_event,
++	.connect	= busfreq_input_connect,
++	.disconnect	= busfreq_input_disconnect,
++	.name		= "busfreq",
++	.id_table	= busfreq_input_ids,
++};
++
++static ssize_t input_boosts_show(struct device *dev,
++				 struct device_attribute *attr, char *buf)
++{
++	return sysfs_emit(buf, "%lu\n", input_boost_count);
++}
++static DEVICE_ATTR_RO(input_boosts);
++#endif
++
+ int get_bus_freq_mode(void)
+ {
+ 	return cur_bus_freq_mode;
+@@ -683,6 +803,7 @@
+ 	&dev_attr_time_in_mode.attr,
+ #ifdef CONFIG_IMX8M_BUSFREQ_OMARKABLE
+ 	&dev_attr_holders.attr,
++	&dev_attr_input_boosts.attr,
+ #endif
+ 	NULL
+ };
+@@ -839,6 +960,10 @@
+ 	INIT_DELAYED_WORK(&bus_freq_daemon, bus_freq_daemon_handler);
+ 	register_pm_notifier(&imx_bus_freq_pm_notifier);
+ 	register_reboot_notifier(&imx_busfreq_reboot_notifier);
++#ifdef CONFIG_IMX8M_BUSFREQ_OMARKABLE
++	if (input_register_handler(&busfreq_input_handler))
++		dev_warn(busfreq_dev, "no input boost: handler not registered\n");
++#endif
+ 
+ 	/* enter low bus mode if no high speed device enabled */
+ 	schedule_delayed_work(&bus_freq_daemon, msecs_to_jiffies(10000));

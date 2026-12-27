@@ -1,0 +1,31 @@
+From: omarkable contributors <59170+peconi@users.noreply.github.com>
+Subject: [PATCH 2/2] mxc: hantro_845_h1: log the encoder's ID register at probe
+
+The H1 encoder driver reads its ID register at probe but reports the result
+only through PDEBUG, which compiles to nothing. Report it with pr_info on
+success and pr_err (including the value read) on a mismatch, for omarkable's
+vpu-probe device tree. Nothing else changes; the driver is not built by
+ferrari_defconfig.
+
+SPDX-License-Identifier: GPL-2.0-only
+---
+--- a/drivers/mxc/hantro_845_h1/hx280enc.c
++++ b/drivers/mxc/hantro_845_h1/hx280enc.c
+@@ -785,7 +785,7 @@
+ 		(((hwid >> 16) & 0xFFFF) != ((ENC_HW_ID3 >> 16) & 0xFFFF)) &&
+ 		(((hwid >> 16) & 0xFFFF) != ((ENC_HW_ID4 >> 16) & 0xFFFF)) &&
+ 		(((hwid >> 16) & 0xFFFF) != ((ENC_HW_ID5 >> 16) & 0xFFFF))) {
+-		PDEBUG(KERN_ERR "hx280enc: HW not found at 0x%08lx\n", hx280enc_data.iobaseaddr);
++		pr_err("hx280enc: HW not found at 0x%08lx (ID 0x%08lx)\n", hx280enc_data.iobaseaddr, hwid);
+ #ifdef HX280ENC_DEBUG
+ 		dump_regs((unsigned long) &hx280enc_data);
+ #endif
+@@ -796,7 +796,7 @@
+ 	hx280enc_data.hw_id = hwid;
+ 	hx280enc_data.is_valid = 1;
+ 
+-	PDEBUG(KERN_INFO "hx280enc: HW at base <0x%08lx> with ID <0x%08lx>\n", hx280enc_data.iobaseaddr, hwid);
++	pr_info("hx280enc: HW at base <0x%08lx> with ID <0x%08lx>\n", hx280enc_data.iobaseaddr, hwid);
+ 	return 0;
+ }
+ 

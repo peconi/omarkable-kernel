@@ -1,0 +1,8 @@
+# Build outputs and work dirs (build.sh defaults to ~/omarkable-build, outside the repo)
+/work/
+/out/
+*.tar.gz
+*.part
+# Read from a user's own tablet by tools/stock-abi.sh: derived from reMarkable's binaries,
+# never committed or published.
+/abi/

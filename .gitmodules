@@ -1,0 +1,4 @@
+[submodule "source/linux-imx-rm"]
+	path = source/linux-imx-rm
+	url = https://github.com/reMarkable/linux-imx-rm.git
+	branch = rmpp_6.12.49_v3.29.x

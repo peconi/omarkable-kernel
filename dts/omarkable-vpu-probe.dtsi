@@ -1,0 +1,42 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * omarkable: the VPU-probe DTB variant for the reMarkable Paper Pro (ferrari).
+ *
+ * What it is for: switching on the Hantro video engine (G1, G2, H1 and their block control) of
+ * an i.MX 8M Mini Quad (MIMX8MM6). reMarkable's tree disables these nodes on every unit. Nothing
+ * here writes a fuse.
+ *
+ * It does NOT tell a Quad from a QuadLite (MIMX8MM5, video engine fused off). NXP's U-Boot would
+ * mark these nodes "disabled" on a Lite part (ft_system_setup(), disable_vpu_nodes()), but
+ * reMarkable's board file replaces ft_system_setup() with one that only adds the OP-TEE node
+ * (board/reMarkable/ferrari/ferrari.c), so they stay "okay" on every unit, and on a QuadLite the
+ * block-control driver would then reach a block that is fused off. Read the variant fuse first
+ * (docs/testing.md section 2, tools/ocotp-variant.sh); boot this only on a Quad. The Paper Pro
+ * tested on 2026-12-25 is a QuadLite.
+ *
+ * On a Quad, loading NXP's decoder driver by hand (hantrodec_845s, patched by patches/0001 to log
+ * the ID register) reads the core's ID: 0x6731 (G1) and 0x6732 (G2).
+ *
+ * build.sh compiles it as ferrari-rev-<c..f>-omk-vpu-probe.dts = the stock board file + this
+ * fragment.
+ */
+
+/ {
+	omarkable,variant = "vpu-probe";
+};
+
+&vpu_blk_ctrl {
+	status = "okay";
+};
+
+&vpu_g1 {
+	status = "okay";
+};
+
+&vpu_g2 {
+	status = "okay";
+};
+
+&vpu_h1 {
+	status = "okay";
+};

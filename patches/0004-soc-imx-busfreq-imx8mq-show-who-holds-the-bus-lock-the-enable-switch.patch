@@ -1,0 +1,202 @@
+From: omarkable contributors <59170+peconi@users.noreply.github.com>
+Subject: [PATCH 4/6] soc: imx: busfreq-imx8mq: show who holds the bus, lock the enable switch
+
+The DDR bus drops from 3000 MT/s to its low set point (100 MT/s, DRAM rail
+0.95 V to 0.80 V) only while no driver holds a high request, and the driver
+shows only time_in_mode, not who holds it. On the reMarkable Paper Pro that
+made one cable look like a property of the kernel: with a USB cable in, the
+i.MX USB glue holds the bus high, and every reading taken over that cable
+read "High" only.
+
+With the new CONFIG_IMX8M_BUSFREQ_OMARKABLE, requests made through
+request_bus_freq_dbg()/release_bus_freq_dbg() (every holder that matters in
+reMarkable's tree: USB, eMMC, LCDIF, DSI, UART, CAAM, OP-TEE, touch, e-paper
+PMIC) are counted per device and mode, and a read-only "holders" file next to
+time_in_mode lists the current mode, the three totals and each holder;
+requests made with the plain functions appear as "untracked". The "enable"
+switch now takes bus_freq_mutex like every request does: it changes the DDR
+frequency, and without the lock a driver's request in the same moment could
+start a second change concurrently.
+
+Without CONFIG_IMX8M_BUSFREQ_OMARKABLE (reMarkable's ferrari_defconfig) the
+driver behaves exactly as before.
+
+SPDX-License-Identifier: GPL-2.0-only
+---
+--- a/drivers/soc/imx/Kconfig
++++ b/drivers/soc/imx/Kconfig
+@@ -18,6 +18,16 @@
+ 	default ARCH_MXC
+ 	select HAVE_IMX_BUSFREQ
+ 
++config IMX8M_BUSFREQ_OMARKABLE
++	bool "omarkable additions to the i.MX8M busfreq driver"
++	depends on IMX8M_BUSFREQ
++	default n
++	help
++	  Adds a read-only "holders" file next to busfreq's time_in_mode that
++	  lists the current requests per device, and serialises the "enable"
++	  switch with the driver's own lock. Without this option the driver
++	  is compiled exactly as before.
++
+ config IMX8M_PM_DOMAINS
+ 	tristate "i.MX8M PM domains"
+ 	default ARCH_MXC
+--- a/drivers/soc/imx/busfreq-imx8mq.c
++++ b/drivers/soc/imx/busfreq-imx8mq.c
+@@ -459,6 +459,104 @@
+ 	mutex_unlock(&bus_freq_mutex);
+ }
+ EXPORT_SYMBOL(release_bus_freq);
++
++#ifdef CONFIG_IMX8M_BUSFREQ_OMARKABLE
++/*
++ * omarkable: who holds the bus. Every request made through the _dbg
++ * wrappers (almost every caller in this tree) is counted per device name and
++ * mode, so the "holders" file shows which drivers keep the bus up right now
++ * instead of only the total in high_bus_count. Requests made with the plain
++ * functions are shown as "untracked".
++ */
++#define BUSFREQ_HOLDER_NAME_LEN	40
++#define BUSFREQ_HOLDERS		32
++
++struct busfreq_holder {
++	char name[BUSFREQ_HOLDER_NAME_LEN];
++	enum bus_freq_mode mode;
++	int count;
++};
++
++static struct busfreq_holder busfreq_holders[BUSFREQ_HOLDERS];
++static int busfreq_holders_lost;
++static DEFINE_MUTEX(busfreq_holders_mutex);
++
++static void busfreq_holder_count(struct device *dev, enum bus_freq_mode mode,
++				 int delta)
++{
++	const char *name = dev ? dev_name(dev) : "(none)";
++	struct busfreq_holder *h, *free = NULL;
++	int i;
++
++	mutex_lock(&busfreq_holders_mutex);
++	for (i = 0; i < BUSFREQ_HOLDERS; i++) {
++		h = &busfreq_holders[i];
++		if (!h->count) {
++			if (!free)
++				free = h;
++			continue;
++		}
++		if (h->mode == mode &&
++		    !strncmp(h->name, name, BUSFREQ_HOLDER_NAME_LEN - 1)) {
++			h->count += delta;
++			goto out;
++		}
++	}
++	if (delta > 0 && free) {
++		strscpy(free->name, name, BUSFREQ_HOLDER_NAME_LEN);
++		free->mode = mode;
++		free->count = delta;
++	} else {
++		/* a release we never saw requested, or the table is full */
++		busfreq_holders_lost++;
++	}
++out:
++	mutex_unlock(&busfreq_holders_mutex);
++}
++
++static ssize_t holders_show(struct device *dev,
++			    struct device_attribute *attr, char *buf)
++{
++	int high, audio, low, mode, tracked_high = 0, i;
++	ssize_t len;
++
++	mutex_lock(&bus_freq_mutex);
++	high = high_bus_count;
++	audio = audio_bus_count;
++	low = low_bus_count;
++	mode = cur_bus_freq_mode;
++	mutex_unlock(&bus_freq_mutex);
++
++	len = sysfs_emit(buf, "mode %s\nhigh %d\naudio %d\nlow %d\n",
++			 busfreq_mode_name(mode), high, audio, low);
++
++	mutex_lock(&busfreq_holders_mutex);
++	for (i = 0; i < BUSFREQ_HOLDERS; i++) {
++		struct busfreq_holder *h = &busfreq_holders[i];
++
++		if (!h->count)
++			continue;
++		if (h->mode == BUS_FREQ_HIGH)
++			tracked_high += h->count;
++		len += sysfs_emit_at(buf, len, "holder %s %s %d\n", h->name,
++				     busfreq_mode_name(h->mode), h->count);
++	}
++	if (busfreq_holders_lost)
++		len += sysfs_emit_at(buf, len, "lost %d\n", busfreq_holders_lost);
++	mutex_unlock(&busfreq_holders_mutex);
++
++	if (high != tracked_high)
++		len += sysfs_emit_at(buf, len, "untracked High %d\n",
++				     high - tracked_high);
++	return len;
++}
++static DEVICE_ATTR_RO(holders);
++#else
++static inline void busfreq_holder_count(struct device *dev,
++					enum bus_freq_mode mode, int delta)
++{
++}
++#endif
+ 
+ void request_bus_freq_dbg(struct device *dev, enum bus_freq_mode mode)
+ {
+@@ -466,6 +564,7 @@
+ 		printk(KERN_DEBUG "%s: request busfreq %s\n", dev_name(dev),
+ 		       busfreq_mode_name(mode));
+ 
++	busfreq_holder_count(dev, mode, 1);
+ 	request_bus_freq(mode);
+ }
+ EXPORT_SYMBOL(request_bus_freq_dbg);
+@@ -476,6 +575,7 @@
+ 		printk(KERN_DEBUG "%s: release busfreq %s\n", dev_name(dev),
+ 		       busfreq_mode_name(mode));
+ 
++	busfreq_holder_count(dev, mode, -1);
+ 	release_bus_freq(mode);
+ }
+ EXPORT_SYMBOL(release_bus_freq_dbg);
+@@ -508,6 +608,14 @@
+ 				struct device_attribute *attr,
+ 				const char *buf, size_t size)
+ {
++#ifdef CONFIG_IMX8M_BUSFREQ_OMARKABLE
++	/*
++	 * omarkable: the switch changes the DDR frequency like a request does,
++	 * so it takes the same lock; without it a driver's request in the
++	 * same moment could run a second frequency change concurrently.
++	 */
++	mutex_lock(&bus_freq_mutex);
++#endif
+ 	if (strncmp(buf, "1", 1) == 0) {
+ 		bus_freq_scaling_is_active = 1;
+ 		set_high_bus_freq(1);
+@@ -523,6 +631,9 @@
+ 			set_high_bus_freq(1);
+ 		bus_freq_scaling_is_active = 0;
+ 	}
++#ifdef CONFIG_IMX8M_BUSFREQ_OMARKABLE
++	mutex_unlock(&bus_freq_mutex);
++#endif
+ 	return size;
+ }
+ 
+@@ -570,6 +681,9 @@
+ static struct attribute *busfreq_attrs[] = {
+ 	&dev_attr_enable.attr,
+ 	&dev_attr_time_in_mode.attr,
++#ifdef CONFIG_IMX8M_BUSFREQ_OMARKABLE
++	&dev_attr_holders.attr,
++#endif
+ 	NULL
+ };
+ 

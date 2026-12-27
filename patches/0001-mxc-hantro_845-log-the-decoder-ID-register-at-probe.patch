@@ -1,0 +1,22 @@
+From: omarkable contributors <59170+peconi@users.noreply.github.com>
+Subject: [PATCH 1/2] mxc: hantro_845: log the decoder's ID register at probe
+
+The probe already reads each Hantro decoder core's ID register (swreg0) and
+compares its product field with the known cores (0x6731 G1, 0x6732 G2), but
+only logs the raw value at debug level. Log it at info level, so one boot of
+omarkable's vpu-probe device tree shows in dmesg whether the video engine
+answers. Nothing else changes; the driver is not built by ferrari_defconfig.
+
+SPDX-License-Identifier: GPL-2.0-only
+---
+--- a/drivers/mxc/hantro_845/hantrodec_845s.c
++++ b/drivers/mxc/hantro_845/hantrodec_845s.c
+@@ -1741,7 +1741,7 @@
+ 	//for (i = 0; i < cores; i++) {
+ 		if (dev->hwregs != NULL) {
+ 			hwid = readl(dev->hwregs);
+-			pr_debug("hantrodec: Core %d HW ID=0x%16lx\n", dev->core_id, hwid);
++			pr_info("hantrodec: Core %d HW ID=0x%08lx\n", dev->core_id, hwid);
+ 			hwid = (hwid >> 16) & 0xFFFF; /* product version only */
+ 
+ 			while (num_hw--) {

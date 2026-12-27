@@ -1,0 +1,18 @@
+omarkable-kernel is distributed under two licenses, chosen per file:
+
+- GPL-2.0-only (LICENSES/GPL-2.0.txt): everything that is or becomes part of the Linux kernel:
+  patches/, config/, dts/. The kernel source itself is reMarkable's published tree, also
+  GPL-2.0-only, fetched from reMarkable and never stored in this repository.
+- MIT (LICENSES/MIT.txt): the scripts that fetch and build it: build.sh, fetch.sh, tools/,
+  source/pin.env.
+
+Every file carries an SPDX-License-Identifier line naming its license; documentation (README.md,
+docs/) is MIT.
+
+This repository never contains reMarkable's binaries (kernel images, modules, firmware, device
+trees taken from a tablet, display libraries). Files read from a user's own tablet by
+tools/stock-abi.sh stay on that user's machine (abi/, ignored by git).
+
+Anyone distributing a kernel built from this repository distributes GPL-2.0 binaries and must
+offer the corresponding source: reMarkable's tarball named in source/pin.env plus this
+repository at the commit that built it.

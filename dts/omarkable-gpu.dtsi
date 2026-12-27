@@ -1,0 +1,43 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * omarkable: the GPU DTB variant for the reMarkable Paper Pro (ferrari).
+ *
+ * reMarkable's tree describes the i.MX 8M Mini GPU for NXP's closed galcore driver
+ * (gpu@38000000, "fsl,imx8mm-gpu", both cores in one node) and keeps it disabled. This fragment
+ * turns the same node into the 3D core (Vivante GC600 as etnaviv reads it) in the form of the
+ * in-tree etnaviv driver (CONFIG_DRM_ETNAVIV, binding vivante,gc.yaml), and enables it. Keeping
+ * the node (instead of adding a new one) keeps the thermal map's cooling-device reference to it
+ * valid; etnaviv registers the cooling device because #cooling-cells stays.
+ *
+ * The 2D core (GC520 per etnaviv, at 0x38008000) is left out: the panel bridge spends a few
+ * milliseconds per update on the CPU, so it has nothing to win (docs/hardware.md, omarkable).
+ * Clock setup follows the recipe android-on-remarkable-paper-pro reported working on this
+ * tablet (MIT, kernel/gpu-etnaviv-dt.patch), restated here as a fragment. Booted on 2026-12-25:
+ * etnaviv reads GC600 revision 4653, Mesa gives OpenGL ES 2.0 (docs/testing.md section 3).
+ *
+ * build.sh compiles it as ferrari-rev-<c..f>-omk-gpu.dts = the stock board file + this fragment.
+ */
+
+/ {
+	omarkable,variant = "gpu";
+};
+
+&gpu {
+	/delete-property/ reg-names;
+	/delete-property/ interrupt-names;
+	/delete-property/ throttle,max_state;
+	compatible = "vivante,gc";
+	reg = <0x0 0x38000000 0x0 0x8000>;
+	interrupts = <GIC_SPI 3 IRQ_TYPE_LEVEL_HIGH>;
+	clocks = <&clk IMX8MM_CLK_GPU_AHB>,
+		 <&clk IMX8MM_CLK_GPU_BUS_ROOT>,
+		 <&clk IMX8MM_CLK_GPU3D_ROOT>,
+		 <&clk IMX8MM_CLK_GPU3D_ROOT>;
+	clock-names = "reg", "bus", "core", "shader";
+	assigned-clocks = <&clk IMX8MM_CLK_GPU3D_CORE>,
+			  <&clk IMX8MM_GPU_PLL_OUT>;
+	assigned-clock-parents = <&clk IMX8MM_GPU_PLL_OUT>;
+	assigned-clock-rates = <0>, <800000000>;
+	power-domains = <&pgc_gpu>;
+	status = "okay";
+};

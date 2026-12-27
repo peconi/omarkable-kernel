@@ -1,0 +1,190 @@
+From: omarkable contributors <59170+peconi@users.noreply.github.com>
+Subject: [PATCH 8/8] Bluetooth: btnxpuart: recover a controller left at the wrong speed
+
+reMarkable's copy of btnxpuart (OS 3.29.1.0) reruns the whole setup at every
+power on (HCI_QUIRK_NON_PERSISTENT_SETUP) and returns the controller to its
+initial 115200 baud in nxp_shutdown(). When the controller does not answer
+that last command (it had stopped answering before the power off), it stays
+at its operational 3000000 baud while the next setup talks to it at 115200
+only. Every later power on then fails (HCI_Reset times out), a reload of the
+driver does not help ("FW already running"), and only a restart brings
+Bluetooth back. Seen on a Paper Pro after Bluetooth was switched off and on
+with rfkill while the controller hung.
+
+Two changes:
+
+- When the firmware is already running, nxp_setup() asks the controller for
+  its local version at 115200 and then at the operational speed, and keeps
+  the speed that answers; with neither it fails the power on cleanly instead
+  of leaving a half-up adapter. Each attempt starts with HCI_CMD_PENDING
+  clear: a command that timed out before (the reset command sent at the
+  power off) leaves it set, and the 6.12 core then drops the completion of
+  the next synchronous command although the controller answered it.
+
+- The driver's independent reset on a command timeout (nxp_reset) is set as
+  hdev->reset, which this 6.12 kernel never calls: hci_cmd_timeout() calls
+  hdev->cmd_timeout. Set it there too, at most once per 30 s, and not while
+  setup is looking for the speed. A controller that stops answering but still
+  takes the reset command then reloads its firmware by itself.
+
+SPDX-License-Identifier: GPL-2.0-only
+---
+--- a/drivers/bluetooth/btnxpuart.c
++++ b/drivers/bluetooth/btnxpuart.c
+@@ -35,6 +35,7 @@
+ #define BTNXPUART_IR_IN_PROGRESS	5
+ #define BTNXPUART_FW_DOWNLOAD_ABORT	6
+ #define BTNXPUART_FW_DUMP_IN_PROGRESS	7
++#define BTNXPUART_FINDING_BAUDRATE	8
+ 
+ /* NXP HW err codes */
+ #define BTNXPUART_IR_HW_ERR		0xb0
+@@ -80,6 +81,9 @@
+ 
+ #define MAX_FW_FILE_NAME_LEN    50
+ 
++/* Shortest interval between two independent resets started by command timeouts */
++#define IND_RESET_MIN_INTERVAL_MS	30000
++
+ /* Default ps timeout period in milliseconds */
+ #define PS_DEFAULT_TIMEOUT_PERIOD_MS     2000
+ 
+@@ -212,6 +216,7 @@
+ 	struct ps_data psdata;
+ 	struct btnxpuart_data *nxp_data;
+ 	struct reset_control *pdn;
++	unsigned long last_ind_reset;
+ };
+ 
+ #define NXP_V1_FW_REQ_PKT	0xa5
+@@ -1445,7 +1450,65 @@
+ 
+ 	return 0;
+ }
++
++/* The controller kept running its firmware across a close and open of hci0 (or a reload of
++ * this driver), so it listens at whatever speed it was left at. nxp_shutdown() returns it to
++ * fw_init_baudrate, but when that command gets no answer (a controller that stopped answering
++ * before the power off) it stays at the operational speed, and a host that only tries
++ * fw_init_baudrate never reaches it again: every later power on fails until a restart.
++ * Ask at fw_init_baudrate, then at the operational speed, and keep the one that answers.
++ */
++static int nxp_find_fw_baudrate(struct hci_dev *hdev)
++{
++	struct btnxpuart_dev *nxpdev = hci_get_drvdata(hdev);
++	u32 rates[2] = { nxpdev->fw_init_baudrate, nxpdev->secondary_baudrate };
++	struct sk_buff *skb;
++	int i, err = -ETIMEDOUT;
+ 
++	serdev_device_set_flow_control(nxpdev->serdev, true);
++	set_bit(BTNXPUART_FINDING_BAUDRATE, &nxpdev->tx_state);
++	for (i = 0; i < ARRAY_SIZE(rates); i++) {
++		serdev_device_set_baudrate(nxpdev->serdev, rates[i]);
++		nxpdev->current_baudrate = rates[i];
++		/* Let bytes received at the previous speed drain, then drop any partial frame */
++		msleep(20);
++		if (!IS_ERR_OR_NULL(nxpdev->rx_skb)) {
++			kfree_skb(nxpdev->rx_skb);
++			nxpdev->rx_skb = NULL;
++		}
++		/* A command that timed out earlier (the independent reset command in
++		 * nxp_shutdown(), the previous attempt here) leaves HCI_CMD_PENDING set, and
++		 * the core then never records this command as the pending request: its
++		 * answer arrives, clears the flag and wakes nobody. Nothing else is in
++		 * flight during setup, so start from a clear flag.
++		 */
++		hci_dev_clear_flag(hdev, HCI_CMD_PENDING);
++		/* A longer wait than the core's command timer: on no answer that timer ends
++		 * the command (and frees the command slot) before the next speed is tried.
++		 */
++		skb = __hci_cmd_sync(hdev, HCI_OP_READ_LOCAL_VERSION, 0, NULL,
++				     2 * HCI_CMD_TIMEOUT);
++		if (!IS_ERR(skb)) {
++			kfree_skb(skb);
++			err = 0;
++			break;
++		}
++		err = PTR_ERR(skb);
++	}
++	clear_bit(BTNXPUART_FINDING_BAUDRATE, &nxpdev->tx_state);
++
++	if (!err && i > 0)
++		bt_dev_warn(hdev, "Controller answered at %u baud, not at %u",
++			    rates[i], rates[0]);
++	if (err) {
++		bt_dev_err(hdev, "Controller answers at neither %u nor %u baud (%d)",
++			   rates[0], rates[1], err);
++		serdev_device_set_baudrate(nxpdev->serdev, nxpdev->fw_init_baudrate);
++		nxpdev->current_baudrate = nxpdev->fw_init_baudrate;
++	}
++	return err;
++}
++
+ /* NXP protocol */
+ static int nxp_setup(struct hci_dev *hdev)
+ {
+@@ -1454,6 +1517,7 @@
+ 	char device_string[30];
+ 	char event_string[50];
+ 	char *envp[] = {device_string, event_string, NULL};
++	bool fw_running = false;
+ 	int err = 0;
+ 
+ 	if (nxp_check_boot_sign(nxpdev)) {
+@@ -1464,6 +1528,7 @@
+ 	} else {
+ 		bt_dev_info(hdev, "FW already running.");
+ 		clear_bit(BTNXPUART_FW_DOWNLOADING, &nxpdev->tx_state);
++		fw_running = true;
+ 	}
+ 
+ 	snprintf(device_string, 30, "BTNXPUART_DEV=%s", dev_name(&serdev->dev));
+@@ -1477,6 +1542,15 @@
+ 
+ 	ps_init(hdev);
+ 
++	if (fw_running) {
++		err = nxp_find_fw_baudrate(hdev);
++		if (err) {
++			if (test_and_clear_bit(BTNXPUART_IR_IN_PROGRESS, &nxpdev->tx_state))
++				hci_dev_clear_flag(hdev, HCI_SETUP);
++			return err;
++		}
++	}
++
+ 	if (test_and_clear_bit(BTNXPUART_IR_IN_PROGRESS, &nxpdev->tx_state))
+ 		hci_dev_clear_flag(hdev, HCI_SETUP);
+ 
+@@ -1554,9 +1628,19 @@
+ static void nxp_reset(struct hci_dev *hdev)
+ {
+ 	struct btnxpuart_dev *nxpdev = hci_get_drvdata(hdev);
++
++	/* nxp_find_fw_baudrate() expects timeouts while it looks for the speed */
++	if (test_bit(BTNXPUART_FINDING_BAUDRATE, &nxpdev->tx_state))
++		return;
++
++	if (nxpdev->last_ind_reset &&
++	    time_before(jiffies, nxpdev->last_ind_reset +
++			msecs_to_jiffies(IND_RESET_MIN_INTERVAL_MS)))
++		return;
+ 
+ 	if (!ind_reset_in_progress(nxpdev) && !fw_dump_in_progress(nxpdev)) {
+-		bt_dev_dbg(hdev, "CMD Timeout detected. Resetting.");
++		bt_dev_info(hdev, "Command timeout, resetting the controller");
++		nxpdev->last_ind_reset = jiffies ? jiffies : 1;
+ 		nxp_set_ind_reset(hdev, NULL);
+ 	}
+ }
+@@ -1903,6 +1987,11 @@
+ 	hdev->shutdown = nxp_shutdown;
+ 	hdev->wakeup = nxp_wakeup;
+ 	hdev->reset = nxp_reset;
++	/* This kernel's hci_cmd_timeout() calls ->cmd_timeout, not ->reset (the newer name
++	 * this driver was written for), so without this the independent reset on a command
++	 * timeout never runs.
++	 */
++	hdev->cmd_timeout = nxp_reset;
+ 	hdev->set_bdaddr = nxp_set_bdaddr;
+ 	SET_HCIDEV_DEV(hdev, &serdev->dev);
+ 

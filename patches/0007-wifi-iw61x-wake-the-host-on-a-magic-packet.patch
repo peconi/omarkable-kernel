@@ -1,0 +1,92 @@
+From: omarkable contributors <59170+peconi@users.noreply.github.com>
+Subject: [PATCH 7/7] wifi: iw61x: wake the host on a magic packet
+
+reMarkable's IW61x driver offers cfg80211's magic packet trigger
+(WIPHY_WOWLAN_MAGIC_PKT) but woal_cfg80211_suspend only clears the
+firmware's host-sleep conditions for it; nothing ever programs a filter
+that matches a magic packet (woal_set_get_wowlan_config has no caller).
+So `iw phy mwiphy0 wowlan enable magic-packet` keeps the association through a
+suspend (cfg80211 leaves the network without a WoWLAN trigger) and the
+firmware still lets only reMarkable's own TCP filter wake the host.
+
+Add the magic packet as a MEF entry the way upstream mwifiex does: the
+interface's MAC repeated 16 times after the six 0xff bytes, at offset 56
+(UDP over IPv4, any port) or 28 (a raw EtherType 0x0842 frame), in host
+sleep, allow and wake the host. The entry joins the MEF table that
+woal_enable_hs sends with the ARP offload later in the same suspend, and
+woal_cancel_hs clears it at the resume. Nothing changes unless userspace
+sets the magic packet trigger (omarkable's Wake from the network does, for
+each sleep).
+
+SPDX-License-Identifier: GPL-2.0-only
+---
+--- a/3rdparty/nxp-iw61x-driver/drivers/net/wireless/nxp/iw61x/wlan_src/mlinux/moal_sta_cfg80211.c
++++ b/3rdparty/nxp-iw61x-driver/drivers/net/wireless/nxp/iw61x/wlan_src/mlinux/moal_sta_cfg80211.c
+@@ -8414,6 +8414,56 @@
+ 	woal_queue_rx_task(handle);
+ 	PRINTM(MCMND, "<--- Leave woal_cfg80211_resume --->\n");
+ 	return 0;
++}
++
++/**
++ * @brief omarkable: a MEF entry that wakes the host on a magic packet
++ *
++ * The driver offers cfg80211's magic packet trigger but only clears the
++ * host-sleep conditions for it, so a magic packet never woke the host. This
++ * adds the filter as upstream mwifiex does: the interface's MAC repeated 16
++ * times after the six 0xff bytes, at offset 56 (UDP over IPv4, any port) or 28
++ * (a raw EtherType 0x0842 frame), offsets in the firmware's 802.3 plus SNAP view
++ * of the frame. The entry joins the MEF table that woal_enable_hs sends with the
++ * ARP offload later in the same suspend (woal_sdio_suspend), and woal_cancel_hs
++ * clears it at the resume.
++ *
++ * @param priv                  A pointer to moal_private structure
++ *
++ * @return                      N/A
++ */
++static void woal_omk_set_magic_packet_filter(moal_private *priv)
++{
++	mlan_ds_misc_mef_flt_cfg mefcfg;
++	mef_entry_t *entry = &mefcfg.mef_entry;
++	mef_filter_t *filter;
++	static const t_u16 offsets[] = {56, 28};
++	int i;
++
++	memset(&mefcfg, 0, sizeof(mefcfg));
++	mefcfg.mef_act_type = MEF_ACT_WOWLAN;
++	mefcfg.criteria = MBIT(0) | MBIT(1); /* broadcast and unicast frames */
++	entry->mode = MBIT(0); /* in host sleep */
++	entry->action = 3; /* allow and wake the host */
++	for (i = 0; i < 2; i++) {
++		filter = &entry->filter_item[i];
++		filter->fill_flag = (FILLING_TYPE | FILLING_REPEAT |
++				     FILLING_OFFSET | FILLING_BYTE_SEQ);
++		filter->type = TYPE_BYTE_EQ;
++		filter->repeat = 16;
++		filter->offset = offsets[i];
++		filter->num_byte_seq = ETH_ALEN;
++		moal_memcpy_ext(priv->phandle, filter->byte_seq,
++				priv->current_addr, ETH_ALEN,
++				sizeof(filter->byte_seq));
++	}
++	entry->rpn[1] = RPN_TYPE_OR;
++	entry->filter_num = 2;
++	if (woal_set_get_wowlan_config(priv, MLAN_ACT_SET, MOAL_IOCTL_WAIT,
++				       &mefcfg) != MLAN_STATUS_SUCCESS)
++		PRINTM(MERROR, "omarkable: magic packet filter not set\n");
++	else
++		pr_info("wlan: omarkable: wake on magic packet armed\n");
+ }
+ 
+ /**
+@@ -8485,6 +8535,10 @@
+ 	PRINTM(MCMND, "wow->four_way_handshake=%d\n", wow->four_way_handshake);
+ 	PRINTM(MCMND, "wow->rfkill_release=%d\n", wow->rfkill_release);
+ 
++	/* omarkable: the magic packet as a firmware filter (see above) */
++	if (wow->magic_pkt)
++		woal_omk_set_magic_packet_filter(priv);
++
+ configure:
+ 	memset(&hscfg, 0, sizeof(mlan_ds_hs_cfg));
+ 	status = woal_set_get_hs_params(priv, MLAN_ACT_GET, MOAL_IOCTL_WAIT,
