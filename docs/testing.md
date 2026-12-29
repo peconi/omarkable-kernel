@@ -2,7 +2,7 @@
 
 How to boot a kernel from this repository on a reMarkable Paper Pro without risking the tablet, how to read the VPU probe, and how to go back. Nothing here writes a fuse, the eMMC boot partitions or the stock slot. Everything runs over SSH from a computer on the USB cable (`ssh omk-full` = full mode, `ssh omk-tablet` = the stock OS; omarkable `docs/full-mode.md` explains both).
 
-Status: written 2026-12-25; the results of the first tests are in "Results 2026-12-25" at the end. Section 8.2 (`v6.12.49-omk4` on the plain slot, and its magic-packet wake) passed on the tablet on 2026-12-26 ("Results 2026-12-26: omk4 on the tablet"); section 8.3 (the CAAM seal) has not run yet.
+Status: written 2026-12-25; the results of the first tests are in "Results 2026-12-25" at the end. Section 8.2 (`v6.12.49-omk4` on the plain slot, and its magic-packet wake) passed on the tablet on 2026-12-26 ("Results 2026-12-26: omk4 on the tablet"); section 8.3 (the CAAM seal) has not run yet. Section 10 (`v6.12.49-omk6`, FUSE) passed on 2026-12-29.
 
 ## How the safety net works
 
@@ -592,3 +592,60 @@ docs/bluetooth.md, "A controller that stops answering". The test, in full mode o
 Draft omk5 build 2 (`slot_kernel_tag=v6.12.49-omk5`, `slot_kernel_check=ok`), the slot's pin naming it
 (the omk4 pin kept as `kernel-pin.env.omk4`), Bluetooth on, Wake on LAN on, the agents' hold armed. Back
 to omk4: the omk4 pin and artifacts, then `omarkable-kernel set omarkable` (plan, then `--execute`).
+
+## 10. FUSE (`CONFIG_FUSE_FS=m`, release `v6.12.49-omk6`)
+
+Why: xdg-document-portal mounts `/run/user/<uid>/doc` through FUSE and exits at start without `/dev/fuse` (omarkable `docs/app-integration.md`). The test, in full mode on `root_b`, from omk5:
+
+1. Baseline on omk5: no `/dev/fuse`; `modprobe fuse` not found; the portal by hand (`/usr/lib/xdg-document-portal --replace` as the session user) fails.
+2. Artifacts from docs/build-log.md build 7 into `/var/lib/omarkable/kernel/v6.12.49-omk6/`, `sha256sum -c --ignore-missing SHA256SUMS`; omk5's into `/var/lib/omarkable/kernel/v6.12.49-omk5/` for the way back; the slot's pin by hand (product branch `wip/omk6`'s `full/kernel-pin.env`, the old one kept as `kernel-pin.env.omk5`); `omarkable-kernel set omarkable`, its plan id and `KERNEL root_b`, from a transient unit.
+3. After the start: `uname -r`, the counter, the acknowledgement; `ls -l /dev/fuse` (10, 229), `modprobe fuse`, `grep fuse /proc/filesystems`.
+4. The portal by hand again: `findmnt /run/user/1000/doc`, `GetMountPoint`, and one document through `org.freedesktop.portal.Documents.Add` (the call a sandboxed app's file chooser result goes through), read back through the mount, then `Delete`; stop the portal and check the mount is gone.
+5. Regression: Wi-Fi, Bluetooth on and off, USB network, panel, input devices, one deep suspend woken by a magic packet (an RTC alarm armed first), one timed restart from the desktop, kernel warnings against omk5's start, the owner's files.
+
+Back to omk5: `cp -p /usr/lib/omarkable/full/kernel-pin.env.omk5 /usr/lib/omarkable/full/kernel-pin.env`, then `omarkable-kernel set omarkable` (plan, then `--execute`) with the files in `/var/lib/omarkable/kernel/v6.12.49-omk5`.
+
+### Results 2026-12-29, the GCC-16 build (the release)
+
+Full mode v1.0.833 on omk5 before the test; the USB cable to a MacBook, the magic packet from a Mac mini on the same Wi-Fi. Times EST.
+
+| Check | omk5 (baseline) | omk6 |
+| --- | --- | --- |
+| `/dev/fuse` | missing | `crw-rw-rw- 10, 229`, made at start |
+| `modprobe fuse` | `Module fuse not found` | loads (`fuse 131072`); `nodev fuse` in `/proc/filesystems`; `/sys/fs/fuse/connections` mounted |
+| Portal by hand | `fuse: device /dev/fuse not found`, `fuse init failed: Can't mount path /run/user/1000/doc` | `fuse.portal` on `/run/user/1000/doc`; `GetMountPoint` answers; `Add` gave a document id, the file read back through `/run/user/1000/doc/<id>/<name>`, `Info` named the original path, `Delete` removed it; the mount went away with the portal |
+| `systemd-analyze` | 313 ms + 13.163 s | 317 ms + 13.525 s (first start), 316 ms + 13.079 s (second) |
+
+- **Switch:** the plan armed `rootb_errcnt=2` first (read back as 2 before the restart); executed 04:30:59; the USB link went down at 14 s, SSH answered 32.2 s after the execute, `boot-ok: root_b acknowledged` at 04:31:30: the first attempt; the counter back at 0, `slot_kernel_tag=v6.12.49-omk6`, `slot_kernel_check=ok`; the kernel log names GCC 16.1.1. `systemctl is-system-running`: running, no failed units.
+- **Wi-Fi** connected (-55 dBm), the gateway answered 2 of 2. **Bluetooth** (off before): `omarchy-bluetooth-power on`, Powered, a 6 s scan listed devices, `off` again. **USB network:** `usb1` up, the UDC `configured`, SSH over the cable throughout. **Panel:** `panel-ready` at every start, the bridge counting updates and LCDIF frames. **Input:** the Type Folio, the Elan touch screen and pen, the power key and the Hall sensors enabled in sway; the PIN typed through a virtual uinput keyboard unlocked the lock screen three times; pen and touch were not exercised by a person or by injected events.
+- **Deep suspend and Wake on LAN:** `omarkable-display sleep 240` as the session user (an RTC alarm 300 s out); suspend entry at 04:40:35 exited at once and the helper's retry entered at 04:40:38.9; the magic packet woke it at 04:41:06 (`hs_wakeup_reason = MAGIC PATTERN`, `pm_wakeup_irq` 200, the SDIO Wi-Fi card); SSH over Wi-Fi answered at once, over the cable 4.1 s after the packet. A first try earlier refused to sleep because an agent's SSH call re-armed its own wake lock ("a wake lock appeared, not suspending"), not a kernel effect.
+- **Restart** from the desktop (the product lane's timing script, one run): restart to the lock screen 24.25 s (v1.0.6's median: 24.8 s), to SSH 18.53 s, the kernel starting at 8.03 s, `omarkable-boot-ok` done at 13.38 s of kernel time, unlocked after.
+- **Kernel warnings** (`journalctl -k -p warning`, numbers masked) of the first omk6 start against omk5's start before it: 11 lines each; new on omk6 `iw61x: CMD_RESP: 0xcf block in pre_asleep!` twice at 15.8 s (in none of the 7 starts in the journal before it; not in the second omk6 start; Wi-Fi worked). Gone: the `watchdog did not stop!` line of omk5's shutdown.
+- **The owner's files:** the 123 non-hidden files under `/home/omk`, sha256 of their sha256 list identical before and after.
+
+Pass. Not covered: the portal as a running user service (the product still masks `xdg-document-portal.service` for users; dropping that mask on kernels with FUSE is the product's follow-up), a plain FUSE mount with sshfs or a fuse3 example, `initramfs/mutants.sh` with the new toolchain.
+
+### Results 2026-12-29, the GCC-13 build (the tested alternative)
+
+The same steps from the GCC-16 build, with docs/build-log.md build 7's tested alternative in `/var/lib/omarkable/kernel/v6.12.49-omk6-gcc13/` (`sha256sum -c` OK) and a hand-written slot pin naming that tag (the GCC-16 pin kept as `kernel-pin.env.omk6`, omk5's as `kernel-pin.env.omk5`).
+
+| Check | GCC-13 build |
+| --- | --- |
+| Switch | plan armed `rootb_errcnt=2` (read back 2 at +4.4 s, before the restart); `boot-ok: root_b acknowledged` 05:18:45 at the first attempt, SSH back 30.9 s after the execute, counter 0, `slot_kernel_check=ok`; `uname` names GCC 13.3.0 and ld 2.42 |
+| FUSE | `fuse` loaded at start by `modprobe@fuse` (`fuse 126976`; GCC-16: 131072), `nodev fuse`, `fusectl` mounted, `/dev/fuse` `crw-rw-rw- 10, 229` |
+| Portal by hand | `fuse.portal` on `/run/user/1000/doc`, `GetMountPoint`, `Add`, read back through the mount, `Info`, `Delete`; the mount gone after the portal stops |
+| `systemd-analyze` | 332 ms + 12.907 s, 322 ms + 12.747 s, 323 ms + 13.127 s (omk5 313 ms + 13.163 s) |
+
+- **Wi-Fi** -55 dBm, the gateway 2 of 2 at every start; **Bluetooth** on, a 7 s scan listed 64 devices, off again; **USB network** up throughout; **panel and input** as for the GCC-16 build.
+- **Deep suspend and Wake on LAN:** two entries refused by the g2194 regulator ("vpdd timer running") and retried by the helper, as on the GCC-16 build; deep suspend 05:23:36, the magic packet at 05:24:23 woke it at 05:24:24.66 (`hs_wakeup_reason = MAGIC PATTERN`, `pm_wakeup_irq` 200); SSH over Wi-Fi at once, over the cable 5 s after the packet.
+- **Restart** from the desktop (the product's timing script): 24.8 s to the lock screen, SSH 20.33 s, the kernel at 7.86 s, `omarkable-boot-ok` at 13.44 s.
+- **Kernel warnings** against omk5's start: the same 10 lines; only the per-boot iw61x `he_cap` value differs (and omk5's shutdown `watchdog did not stop!`); no new line in 3 starts.
+- **The owner's files:** 123, the hash of their hashes identical before and after.
+
+Pass: the same result as the GCC-16 build with omk5's kernel bytes. For a few hours it was the release candidate; the release is the GCC-16 build (the newer compiler), and this build stays the tested alternative.
+
+### State left on the tablet
+
+The GCC-13 build (`slot_kernel_tag=v6.12.49-omk6-gcc13`, `slot_kernel_check=ok`). Later the same day the slot's hand-written pin was replaced by omarkable's own `full/kernel-pin.env` (main 13cf54a, through `device/omk-sync.sh`): the same sums and commit, the tag named `v6.12.49-omk6` as the release will be; the kernel files on the tablet unchanged (410 files under `/boot`, `/usr/lib/modules` and `/var/lib/omarkable/kernel`, the same hash of hashes before and after), `kernel status` still `slot_kernel_check=ok`. The GCC-16 files stay in `/var/lib/omarkable/kernel/v6.12.49-omk6`, omk5's in `.../v6.12.49-omk5`; Bluetooth off as before, Wake on LAN on, unlocked at the desktop, no agent hold.
+
+Then omarkable's pin moved to the GCC-16 build, the release, and the tablet is to move to the published `v6.12.49-omk6` with omarkable's own kernel update.

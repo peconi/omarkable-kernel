@@ -29,6 +29,7 @@ What omarkable's kernel adds to reMarkable's `ferrari_defconfig` (`config/omarka
 | USB network | `USB_USBNET`, `USB_NET_CDCETHER`, `USB_NET_CDC_NCM`, `USB_RTL8152`, `USB_NET_AX88179_178A`, `USB_NET_RNDIS_HOST`, `USB_IPHETH` | USB Ethernet adapters; phone tethering (RNDIS for older Android phones, ipheth for iPhones) |
 | USB serial | `USB_ACM`, `USB_SERIAL` with `USB_SERIAL_FTDI_SIO`, `USB_SERIAL_CP210X`, `USB_SERIAL_CH341` (modules) | microcontroller boards and serial adapters in host mode |
 | USB drive (device side) | `USB_CONFIGFS_MASS_STORAGE` | the tablet as a USB drive for a computer (omarkable Settings > USB > Drive); a bool that selects the mass-storage function into the image, so the stock kernel and the stock-modules set cannot have it |
+| FUSE | `FUSE_FS` (module) | file systems in userspace: the desktop's document portal (`xdg-document-portal`, which mounts `/run/user/<uid>/doc` for app file pickers), AppImages, sshfs, rclone; the stock kernel has no FUSE |
 | Security keys | `HIDRAW`, `USB_HIDDEV` | FIDO2 and U2F (YubiKey); `HIDRAW` sits in the built-in HID core, so only an own kernel has it |
 | Input | `INPUT_UINPUT` | virtual keyboards and tests |
 | zram | lz4 next to zstd, idle tracking, recompression | zstd stays the default, as on stock |

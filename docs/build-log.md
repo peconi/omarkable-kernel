@@ -186,3 +186,48 @@ Build 6a from `wip/btpower` dc3811f (failed the device test, docs/testing.md sec
 - Before the build, the patched `btnxpuart.c` compiled as an external module against the omk4 build tree with `W=1`: no warnings.
 - **Reproducible:** a second clean build of 7381f2a (a fresh clone, fresh extraction, another work directory, `W=~/omarkable-build/kernel-work-omk5-repro`, 22:42 to 22:58 UTC, without the stock-modules step) gave the same `SHA256SUMS` line for line: `fitImage`, `fitImage-gpu`, `fitImage-vpu-probe`, `omk-cryptinit`, the modules tarball, the config and all 12 DTBs, and the same `build-info.txt`.
 - Published as `v6.12.49-omk5` (tag at 7381f2a) with omk4's file set: the six artifacts above plus the stock-modules set and its manifest, carried over byte for byte from omk4 (`684681b6af3f...`, `f83d9a76ce89...`; this build skipped that step, and patch 0008 changes only `btnxpuart`, a module the stock kernel builds itself, which the set never ships). The release's `SHA256SUMS` (the assets only) has sha256 `9e1aef97476af3d6f1e02ccd47c2a8241bf9be7874083a946b5ec69266def974`.
+
+## 2026-12-29: build 7, FUSE (`CONFIG_FUSE_FS=m`, release `v6.12.49-omk6`)
+
+Built twice from the same source. The release, the set omarkable's `full/kernel-pin.env` names under the tag `v6.12.49-omk6`, is the first build: f207a3e on the native arm64 build host with GCC 16.1.1 (the maintainer chose the newer compiler). The second build, the same source on omk5's host and toolchain (GCC 13.3, so the diff to omk5 is FUSE alone), also passed on the tablet; it stays documented below as the tested alternative.
+
+### The release: the native arm64 build host (GCC 16.1.1)
+
+From `wip/fuse` f207a3e (one config block: `CONFIG_FUSE_FS=m`; the fragment check confirmed it landed). The first kernel built on the native arm64 build host (Arch Linux ARM, 8 cores) instead of the shared x86 VM: `CROSS_COMPILE=/usr/bin/ ./build.sh` (fetch, initramfs, kernel, fit, package; stock-modules skipped without `STOCK_CRCS`), its own `W` and `OUT`, `JOBS` 8 (the load was under 2) and `NICE` 19, 04:17:27 to 04:28:27 EST (11 min). Host setup for it: `bc`, `uboot-tools` and `dtc` installed with pacman; Arch's gcc package names its compiler `aarch64-linux-gnu-gcc` too but binutils has no `aarch64-linux-gnu-strip`, so the default `CROSS_COMPILE` stopped at the `omk-cryptinit` strip (attempt at 04:16), and `CROSS_COMPILE=/usr/bin/` uses the native tools.
+
+| Artifact | sha256 | Bytes |
+| --- | --- | --- |
+| `fitImage` | `686ee981c86a807f788243349c94b75f2c6b7646838be2414289a26a275d76c6` | 14001632 |
+| `fitImage-gpu` | `fc00947922e8f7e83e8279dc3e956a7b2f9e2e38e8cd9e592581398eb095d090` | 14000280 |
+| `modules-6.12.49-omarkable-3.29.1.0.tar.gz` | `4f3ec0f389b0c954f1d9049b69c806581a6766853a096a12b118934f1f5983f6` | 3895350 |
+| `omk-cryptinit` | `e3226b7f96efa6e2f008464f0e227b376b450925d6e23dd6e45fa3e282e33c32` | 603552 |
+| `config-6.12.49-omarkable-3.29.1.0` | `36c27ea968ff57870d71e5418f2f7152772802cddc1b0247080be592e553b18d` | 161569 |
+| `SHA256SUMS` (the build's, with DTBs and `fitImage-vpu-probe`) | `1684834c7d014ff5aee0d9e3cd0537d0a7803c77362c53272251f6a764b75185` | |
+| `SHA256SUMS` (release set as for omk5: the six files above, `build-info.txt` `6268d00f4e0e...`, the stock-modules set `684681b6af3f...` and its manifest `f83d9a76ce89...` carried over from omk5; the pinned set) | `63e83dfe9778e9e58be262d45c5654ac87a2ebe8e2e4d974fb9fe6bfcb376867` | |
+
+- **The toolchain changed with the host**, so every built file differs from omk5, not only FUSE: GCC 16.1.1, GNU ld 2.46.0, mkimage 2026.10 and a static glibc 2.43 for `omk-cryptinit` (omk5: Ubuntu's aarch64 cross GCC 13.3.0, binutils 2.42, glibc 2.39). `.config` against omk5's: the four FUSE lines (`FUSE_FS=m`, `CUSE` and `VIRTIO_FS` not set, `FUSE_PASSTHROUGH=y`) plus only compiler-detected lines (`CC_VERSION_TEXT`, `GCC_VERSION=160101`, `AS_VERSION`/`LD_VERSION=24600`, `TOOLS_SUPPORT_RELR=y` with `RELR=y`, `CC_HAS_COUNTED_BY=y`, `CC_HAS_MIN_FUNCTION_ALIGNMENT=y`, `CC_HAS_SANE_FUNCTION_ALIGNMENT=y`, `GCC_PLUGINS` shown as not set). `RELR` packs the kernel's relocations, which is most of the 526336 bytes `fitImage` lost against omk5's 14527968.
+- 206 modules (omk5: 205): `kernel/fs/fuse/fuse.ko.zst` is the new one.
+- One compiler warning in the build log, GCC 16's `-Wunused-but-set-parameter` in `arch/arm64/mm/hugetlbpage.c` (`huge_pte_clear`, reMarkable's unchanged code).
+- `omk-cryptinit` from the unchanged source, now with glibc 2.43: `initramfs/test-init-host.sh` on the build host 15 of 15 (`RESULT pass=15 fail=0`, no loop or dm device left); `initramfs/mutants.sh` was not run (the source did not change).
+- **Reproducible:** a second clean build of f207a3e on the same host (a fresh clone, fresh download and extraction, another work directory, `W=~/omarkable-build/kernel-work-omk6-repro`, 04:43:38 to 04:55:03 EST, without the stock-modules step) gave the same `SHA256SUMS` line for line (`fitImage`, `fitImage-gpu`, `fitImage-vpu-probe`, `omk-cryptinit`, the modules tarball, the config and all 12 DTBs) and the same `build-info.txt`.
+- Booted on the tablet in full mode with one armed attempt and acknowledged at the first try (docs/testing.md section 10).
+- Published as `v6.12.49-omk6`: the tag points at the public commit whose build files are f207a3e's, and the release carries exactly the release set above; omarkable's pin names it (`OMK_KERNEL_SHA256SUMS_SHA256=63e83dfe...`).
+
+### The tested alternative: omk5's toolchain (GCC 13.3), the minimal diff
+
+From main 8628596 (f207a3e's tree plus docs: `config/omarkable.config` with `CONFIG_FUSE_FS=m`), cloned from a git bundle on the x86_64 build VM (Ubuntu 24.04.5, the host and work layout of build 6). Its toolchain packages were unchanged since 2026-12-24 (`dpkg.log`), so they are the ones omk5 used: `gcc-13-aarch64-linux-gnu` 13.3.0-6ubuntu2~24.04.2cross1, `binutils-aarch64-linux-gnu` 2.42-4ubuntu2.12, `libc6-dev-arm64-cross` 2.39-0ubuntu8cross1 (the static glibc of `omk-cryptinit`), `u-boot-tools` 2025.10. `./build.sh kernel`, `fit` and `package` (stock-modules skipped as for omk5) with their own `W` and `OUT`, `JOBS` 4, `NICE` 19, 04:59:40 to 05:15:58 EST (16 min), no compiler warnings.
+
+| Artifact | sha256 | Bytes |
+| --- | --- | --- |
+| `fitImage` | `b2d950ec09cb91abfefaf23b3c98a6088a22b270702ba16bcc8d4d9b0edebb33` | 14527968 |
+| `fitImage-gpu` | `72014ed5f829c73ec7279e32640de152841e8255dc6dc82d9e2fda6c3499b175` | 14526616 |
+| `modules-6.12.49-omarkable-3.29.1.0.tar.gz` | `c401b55844f25cd59f8f1c5d925f56bc6525d3a5d2fb003759763b3321247795` | 3892061 |
+| `omk-cryptinit` | `17d4a028ca0b8300db829eee23b4a62c93898c5bbe7f5abb53ca93d3924508d2` | 597944 |
+| `config-6.12.49-omarkable-3.29.1.0` | `e1a585dddb3b539c1119838be40635aee70bd7b07df121e2bc644d7e6dbaad44` | 161425 |
+| `build-info.txt` | `dfa4d1cff1613d05e3fa309d7c98a71727e8d17bfdfb4a8903f84e0b15e59c9c` | 1418 |
+| `SHA256SUMS` (the build's, with DTBs and `fitImage-vpu-probe`) | `d4667e33bf7a8ce2ae5058a6ae99c310d4e0ba35193865f1407156d4d0048a54` | |
+| `SHA256SUMS` (release set: the six files above, the stock-modules set `684681b6af3f...` and its manifest `f83d9a76ce89...` carried over from omk5; not the pinned set) | `2bd28400b1f1969f8cc10096eb64ae0612a7b393c45097ae7fca5212fb551326` | 744 |
+
+- **The kernel images are omk5's bytes:** `fitImage`, `fitImage-gpu`, `fitImage-vpu-probe`, `omk-cryptinit` and all 12 DTBs have omk5's sha256. `.config` against omk5's: only the four FUSE lines (`FUSE_FS=m`, `CUSE` and `VIRTIO_FS` not set, `FUSE_PASSTHROUGH=y`), no compiler-detected line. The modules tarball adds `kernel/fs/fuse/fuse.ko.zst` (206 modules); the 205 others are byte-identical, the depmod index files regenerated. On the tablet this is omk5's kernel plus a loadable `fuse.ko`.
+- Booted on the tablet in full mode (`slot_kernel_tag=v6.12.49-omk6-gcc13`, from a hand-written slot pin), acknowledged at the first try; the full check list of docs/testing.md section 10 passed.
+- Not published: the release is the GCC-16 build above. omarkable's pin named this set for a few hours on 2026-12-29 (`OMK_KERNEL_SHA256SUMS_SHA256=2bd28400...`, never released) before it moved to the GCC-16 set.
