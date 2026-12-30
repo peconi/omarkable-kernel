@@ -649,3 +649,10 @@ Pass: the same result as the GCC-16 build with omk5's kernel bytes. For a few ho
 The GCC-13 build (`slot_kernel_tag=v6.12.49-omk6-gcc13`, `slot_kernel_check=ok`). Later the same day the slot's hand-written pin was replaced by omarkable's own `full/kernel-pin.env` (main 13cf54a, through `device/omk-sync.sh`): the same sums and commit, the tag named `v6.12.49-omk6` as the release will be; the kernel files on the tablet unchanged (410 files under `/boot`, `/usr/lib/modules` and `/var/lib/omarkable/kernel`, the same hash of hashes before and after), `kernel status` still `slot_kernel_check=ok`. The GCC-16 files stay in `/var/lib/omarkable/kernel/v6.12.49-omk6`, omk5's in `.../v6.12.49-omk5`; Bluetooth off as before, Wake on LAN on, unlocked at the desktop, no agent hold.
 
 Then omarkable's pin moved to the GCC-16 build, the release, and the tablet is to move to the published `v6.12.49-omk6` with omarkable's own kernel update.
+
+## 11. Wake filters by name (`patches/0009`, `v6.12.49-omk7`)
+
+Why: reMarkable's driver let any TCP frame wake the sleeping tablet; the Signal client's server closing its idle connection woke it every 1 to 2.5 minutes. The test, in full mode on `root_b` from omk6: the release set from docs/build-log.md build 8 into `/var/lib/omarkable/kernel/v6.12.49-omk7/` (`sha256sum -c` OK), the product's pin naming omk7 synced with omarkable's dev loop, then `omarkable-kernel set omarkable`, its plan id and `KERNEL root_b`, from a transient unit. After the start: `/sys/module/iw61x_mlan/parameters/omk_wake_filters` reads `magic`; sleep with Wake on LAN on and the Signal client running: no wake for 10 minutes; one magic packet from another computer wakes it; with `magic,tcp-any` an SSH attempt wakes it again.
+
+Results 2026-12-29 (the plan armed `rootb_errcnt=2`; executed 23:35:53 EST, SSH back after 30 s, `boot-ok: root_b acknowledged` 23:36:27 at the first attempt, counter 0, `slot_kernel_tag=v6.12.49-omk7`, `slot_kernel_check=ok`, `/proc/version` names GCC 16.1.1; Wi-Fi connected, Bluetooth off as found, `/dev/fuse` present).
+

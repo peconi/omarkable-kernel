@@ -231,3 +231,23 @@ From main 8628596 (f207a3e's tree plus docs: `config/omarkable.config` with `CON
 - **The kernel images are omk5's bytes:** `fitImage`, `fitImage-gpu`, `fitImage-vpu-probe`, `omk-cryptinit` and all 12 DTBs have omk5's sha256. `.config` against omk5's: only the four FUSE lines (`FUSE_FS=m`, `CUSE` and `VIRTIO_FS` not set, `FUSE_PASSTHROUGH=y`), no compiler-detected line. The modules tarball adds `kernel/fs/fuse/fuse.ko.zst` (206 modules); the 205 others are byte-identical, the depmod index files regenerated. On the tablet this is omk5's kernel plus a loadable `fuse.ko`.
 - Booted on the tablet in full mode (`slot_kernel_tag=v6.12.49-omk6-gcc13`, from a hand-written slot pin), acknowledged at the first try; the full check list of docs/testing.md section 10 passed.
 - Not published: the release is the GCC-16 build above. omarkable's pin named this set for a few hours on 2026-12-29 (`OMK_KERNEL_SHA256SUMS_SHA256=2bd28400...`, never released) before it moved to the GCC-16 set.
+
+## 2026-12-29: build 8, Wi-Fi wake filters by name (`patches/0009`, released as `v6.12.49-omk7`)
+
+From `wip/omk7` ec15179 (patch 0009 only; config unchanged) on the native arm64 build host as build 7: `CROSS_COMPILE=/usr/bin/ ./build.sh`, its own `W` and `OUT`, `JOBS` 8, `NICE` 19, GCC 16.1.1, GNU ld 2.46.0, 23:17:31 to 23:28:44 EST (11 min 13 s), no compiler warning. A first build of an earlier form of the patch (one boolean parameter, 7b882f5, 22:58:36 to 23:09:51) was replaced the same evening by the list of names and never used.
+
+| Artifact | sha256 | Bytes |
+| --- | --- | --- |
+| `fitImage` | `686ee981c86a807f788243349c94b75f2c6b7646838be2414289a26a275d76c6` (omk6's bytes) | 14001632 |
+| `fitImage-gpu` | `fc00947922e8f7e83e8279dc3e956a7b2f9e2e38e8cd9e592581398eb095d090` (omk6's bytes) | 14000280 |
+| `modules-6.12.49-omarkable-3.29.1.0.tar.gz` | `a53fc4c6acda2608beb5d6871caefe5da6a70d95238e5bd94c7fd28523a9e9bc` | 3896256 |
+| `omk-cryptinit` | `e3226b7f96efa6e2f008464f0e227b376b450925d6e23dd6e45fa3e282e33c32` (omk6's) | 603552 |
+| `config-6.12.49-omarkable-3.29.1.0` | `36c27ea968ff57870d71e5418f2f7152772802cddc1b0247080be592e553b18d` (omk6's) | 161569 |
+| `build-info.txt` | `fe4b4ca50da3f338a43da90c4b14506aa4a5b800e1d0fd09bf8a2dd9aec2275c` | |
+| `SHA256SUMS` (the build's, with DTBs and `fitImage-vpu-probe`) | `7ec4535d5d6102dda53f2e2fac282ba1da9f629bf0775b36b478038c9732f147` | |
+| `SHA256SUMS` (release set as for omk6: the six files above, the stock-modules set `684681b6af3f...` and its manifest `f83d9a76ce89...` carried over; the pinned set) | `c6ff2b6a9c235ccf680658a1990ada747a912c14c7428cba91bcfb1610d970a7` | |
+
+- The IW61x driver is a module, so the kernel images, the DTBs, `omk-cryptinit` and the config are omk6's bytes; only the modules tarball differs (`iw61x_mlan.ko` and `iw61x_sdw61x.ko`).
+- The three changed objects were compile-checked first with build 7's own compiler commands on scratch copies (no file of the shared tree changed).
+- Booted on the tablet with one armed attempt (docs/testing.md section 11). Released as `v6.12.49-omk7` on 2026-12-30: this release set, unchanged.
+

@@ -1,0 +1,148 @@
+From: omarkable contributors <59170+peconi@users.noreply.github.com>
+Subject: [PATCH 9/9] wifi: iw61x: wake filters by name, the magic packet by default
+
+reMarkable's IW61x driver appends its own MEF entry, "an IPv4 or IPv6 TCP
+frame wakes the host", to every filter table it sends to the firmware
+(wlan_generate_remarkable_custom_filter, called unconditionally from
+wlan_set_mef_entry). With Wake on LAN armed, a sleeping tablet therefore
+woke for any TCP frame: a server closing an idle HTTPS connection (a
+messenger's, every one to three minutes) woke it as often as an SSH
+attempt, and the firmware reports both as "MAGIC PATTERN".
+
+Make the host-sleep wake filters a list of names in the new mlan parameter
+omk_wake_filters (/sys/module/iw61x_mlan/parameters/omk_wake_filters,
+0644, comma or space separated, default "magic"):
+
+  magic    the Wake-on-LAN magic packet entry of patches/0007 (still only
+           with cfg80211's magic-packet trigger set)
+  tcp-any  reMarkable's any-TCP entry, the old behaviour
+
+Unknown names are ignored with a log line, so a later filter name can be
+added without breaking older userspace. The list is read at every filter
+table, so a write takes effect at the next suspend. With the default only
+the ARP and IPv6 neighbour offload and the magic packet stay in the table.
+Each table that arms entries logs one line saying whether tcp-any is in.
+
+SPDX-License-Identifier: GPL-2.0-only
+---
+--- a/3rdparty/nxp-iw61x-driver/drivers/net/wireless/nxp/iw61x/wlan_src/mlan/mlan_misc.c
++++ b/3rdparty/nxp-iw61x-driver/drivers/net/wireless/nxp/iw61x/wlan_src/mlan/mlan_misc.c
+@@ -6720,6 +6720,9 @@
+ 	t_u8 *buf;
+ 	t_u32 i, buf_len;
+ 	pmlan_callbacks pcb;
++	/* omarkable: reMarkable's any-TCP filter only when omk_wake_filters names
++	 * tcp-any (mlan_module.c); read once, so the count and the entries agree */
++	t_u32 any_tcp = (omk_wake_filter_mask() & OMK_WAKE_TCP_ANY) ? 1 : 0;
+ 
+ 	ENTER();
+ 
+@@ -6747,7 +6750,8 @@
+ 	/** Fill HostCmd_DS_MEF_CFG*/
+ 	mef_hdr = (HostCmd_DS_MEF_CFG *)(buf + buf_len);
+ 	mef_hdr->criteria = wlan_cpu_to_le32(pmef->criteria);
+-	mef_hdr->nentries = wlan_cpu_to_le16(pmef->entry_num + 1); /* +1 for wlan_generate_remarkable_custom_filter */
++	/* omarkable: +1 for wlan_generate_remarkable_custom_filter only when asked */
++	mef_hdr->nentries = wlan_cpu_to_le16(pmef->entry_num + any_tcp);
+ 	buf_len += sizeof(HostCmd_DS_MEF_CFG);
+ 
+ 	/** generate mef entry data*/
+@@ -6770,7 +6774,13 @@
+ 		buf_len += (stack->sp + sizeof(stack->sp));
+ 	}
+ 
+-	ret = wlan_generate_remarkable_custom_filter(pmadapter, buf, &buf_len);
++	if (pmef->entry_num)
++		PRINTM(MMSG, "omarkable: MEF table of %u entries, tcp-any: %s\n",
++		       pmef->entry_num + any_tcp, any_tcp ? "yes" : "no");
++	/* ret is MLAN_STATUS_SUCCESS here (every failure above jumps out) */
++	if (any_tcp)
++		ret = wlan_generate_remarkable_custom_filter(pmadapter, buf,
++							      &buf_len);
+ 	if (ret != MLAN_STATUS_SUCCESS) {
+ 		PRINTM(MERROR, "Error generating custom filter\n");
+ 		goto err_handle;
+--- a/3rdparty/nxp-iw61x-driver/drivers/net/wireless/nxp/iw61x/wlan_src/mlan/mlan_module.c
++++ b/3rdparty/nxp-iw61x-driver/drivers/net/wireless/nxp/iw61x/wlan_src/mlan/mlan_module.c
+@@ -79,4 +79,43 @@
+ MODULE_AUTHOR("NXP");
+ MODULE_VERSION(MLAN_RELEASE_VERSION);
+ MODULE_LICENSE("GPL");
++
++/*
++ * omarkable: the wake filters the firmware gets while the host sleeps, by name,
++ * comma or space separated (default "magic"):
++ *   magic    the Wake-on-LAN magic packet (patches/0007; with the WoWLAN
++ *            magic-packet trigger set)
++ *   tcp-any  any IPv4 or IPv6 TCP frame, reMarkable's own filter, which its
++ *            driver appended to every MEF table (wlan_set_mef_entry), so a
++ *            server closing an idle connection woke a sleeping tablet
++ * Unknown names are ignored with a log line. Read at every filter table, so a
++ * write takes effect at the next suspend.
++ */
++static char omk_wake_filters[128] = "magic";
++module_param_string(omk_wake_filters, omk_wake_filters, sizeof(omk_wake_filters), 0644);
++MODULE_PARM_DESC(omk_wake_filters,
++		 "omarkable: wake filters in host sleep, comma separated: magic (Wake-on-LAN magic packet), tcp-any (any IPv4 or IPv6 TCP frame, reMarkable's filter); default magic");
++
++t_u32 omk_wake_filter_mask(void)
++{
++	char buf[sizeof(omk_wake_filters)];
++	char *s = buf, *name;
++	t_u32 mask = 0;
++
++	kernel_param_lock(THIS_MODULE);
++	strscpy(buf, omk_wake_filters, sizeof(buf));
++	kernel_param_unlock(THIS_MODULE);
++	while ((name = strsep(&s, ", \n")) != NULL) {
++		if (!*name)
++			continue;
++		if (!strcmp(name, "magic"))
++			mask |= OMK_WAKE_MAGIC;
++		else if (!strcmp(name, "tcp-any"))
++			mask |= OMK_WAKE_TCP_ANY;
++		else
++			pr_warn("wlan: omarkable: unknown wake filter \"%s\" ignored\n", name);
++	}
++	return mask;
++}
++EXPORT_SYMBOL(omk_wake_filter_mask);
+ #endif /* LINUX */
+--- a/3rdparty/nxp-iw61x-driver/drivers/net/wireless/nxp/iw61x/wlan_src/mlan/mlan_decl.h
++++ b/3rdparty/nxp-iw61x-driver/drivers/net/wireless/nxp/iw61x/wlan_src/mlan/mlan_decl.h
+@@ -3254,4 +3254,9 @@
+ 	TYPE_PTR,
+ } data_type;
+ 
++/* omarkable: the wake filters named in mlan's omk_wake_filters parameter (mlan_module.c) */
++#define OMK_WAKE_MAGIC (1U << 0)
++#define OMK_WAKE_TCP_ANY (1U << 1)
++t_u32 omk_wake_filter_mask(void);
++
+ #endif /* !_MLAN_DECL_H_ */
+--- a/3rdparty/nxp-iw61x-driver/drivers/net/wireless/nxp/iw61x/wlan_src/mlinux/mlan_decl.h
++++ b/3rdparty/nxp-iw61x-driver/drivers/net/wireless/nxp/iw61x/wlan_src/mlinux/mlan_decl.h
+@@ -3254,4 +3254,9 @@
+ 	TYPE_PTR,
+ } data_type;
+ 
++/* omarkable: the wake filters named in mlan's omk_wake_filters parameter (mlan_module.c) */
++#define OMK_WAKE_MAGIC (1U << 0)
++#define OMK_WAKE_TCP_ANY (1U << 1)
++t_u32 omk_wake_filter_mask(void);
++
+ #endif /* !_MLAN_DECL_H_ */
+--- a/3rdparty/nxp-iw61x-driver/drivers/net/wireless/nxp/iw61x/wlan_src/mlinux/moal_sta_cfg80211.c
++++ b/3rdparty/nxp-iw61x-driver/drivers/net/wireless/nxp/iw61x/wlan_src/mlinux/moal_sta_cfg80211.c
+@@ -8535,8 +8535,9 @@
+ 	PRINTM(MCMND, "wow->four_way_handshake=%d\n", wow->four_way_handshake);
+ 	PRINTM(MCMND, "wow->rfkill_release=%d\n", wow->rfkill_release);
+ 
+-	/* omarkable: the magic packet as a firmware filter (see above) */
+-	if (wow->magic_pkt)
++	/* omarkable: the magic packet as a firmware filter (see above), when
++	 * mlan's omk_wake_filters names it (the default) */
++	if (wow->magic_pkt && (omk_wake_filter_mask() & OMK_WAKE_MAGIC))
+ 		woal_omk_set_magic_packet_filter(priv);
+ 
+ configure:
