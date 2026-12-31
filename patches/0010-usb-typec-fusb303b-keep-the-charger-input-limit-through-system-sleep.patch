@@ -1,0 +1,233 @@
+From: omarkable contributors <59170+peconi@users.noreply.github.com>
+Subject: [PATCH 10/10] usb: typec: fusb303b: keep the charger input limit through system sleep
+
+On a reMarkable Paper Pro left on a charger with the USB gadget bound,
+a system suspend leaves the charger's input limit (max77963 CHGIN_ILIM)
+at this driver's safe current, 50mA from the device tree, for the whole
+sleep. The battery then charges at about 10mA instead of more than 1A.
+
+The stock 3.29.1.0 userspace does not hit this in normal use: its udev
+rule 43-charger.rules takes the udev.charger wake lock while a charger is
+online in Charger mode, so the system does not suspend on a charger. The
+path is latent and bites any build that does sleep on a charger, the
+stock one too once that wake lock is released.
+
+The chain in this kernel:
+
+ 1. chipidea udc_suspend() takes a connected gadget off the bus with
+    usb_gadget_disconnect().
+ 2. The composite driver's disconnect calls usb_gadget_vbus_draw(0):
+    ci_udc_vbus_draw() -> usb_phy_set_power() ->
+    usb_phy_set_charger_current(0). For a port the i.MX BC1.2 detection
+    typed SDP, DCP or CDP the value changes, so the PHY's chg_work runs
+    its atomic notifier, fusb303b_usbphy_ncb().
+ 3. fusb303b_negotiate_entry_work() writes the safe current at once and
+    schedules the port read one second later. That read never runs
+    before the sleep: fusb303b_suspend() cancels it when the controller
+    suspends first, and when fusb303b suspends first its timer only
+    fires after the wake.
+ 4. A resume with the controller's power lost notifies twice:
+    udc_resume() drops the VBUS session in the device resume phase,
+    and ci_power_lost_work starts it again after the thaw (BC1.2, one
+    more notice). The read then puts the real limit back, so the drop
+    is not visible while the system is awake.
+
+The notice in step 2 describes the controller going down for the sleep,
+not the cable. Attach, detach and BC_LVL changes still raise the
+FUSB303B interrupt.
+
+Ignore USB PHY notices from .prepare to .complete, unless the last limit
+depends on the gadget being configured: 500mA from a standard downstream
+port, which USB 2.0 allows only while configured, still follows the
+controller down as before. Type-C current and the BC1.2 DCP and CDP
+limits do not depend on the USB state and are kept. .prepare runs for
+every device before any .suspend, so this holds in either suspend order,
+and it covers the first resume notice; the second one comes after
+.complete as a new VBUS session and takes the usual path.
+
+Close the gaps around it:
+ - .prepare finishes a negotiation already under way, so that a sleep
+   started within a second of a resume or of a notice does not cancel
+   the port read with the limit still at the safe current;
+ - a negotiation still pending in .suspend was queued after .prepare,
+   by a cable change or by a notice for a limit that needs a configured
+   gadget: apply the safe current it would have set first, rather than
+   keep the previous limit through the sleep;
+ - .complete clears the flag (it also runs when the suspend is aborted
+   after .prepare) and reads the port once after the usual debounce,
+   without first dropping to the safe current. A cable change while
+   asleep raises the interrupt, which still takes the full path.
+
+Outside a system sleep transition nothing changes.
+
+omarkable: tested on the host with tests/fusb303b-pm (the driver source
+compiled against a simulated workqueue, interrupt, regmap and charger).
+reMarkable's driver fails 9 of the 18 cases: the limit asleep on a
+Type-C charger in both suspend orders, on a BC1.2 DCP and on a CDP, an
+unplug after .prepare, a notice written between the sleep and .complete,
+and a sleep again 0.1s, 0.3s and 1.8s after a wake. With this patch all
+pass, and each of 10 mutants of it fails at least one case.
+
+SPDX-License-Identifier: GPL-2.0-only
+---
+--- a/drivers/usb/typec/fusb303b.c
++++ b/drivers/usb/typec/fusb303b.c
+@@ -111,6 +111,11 @@
+ 	struct delayed_work negotiate_work;
+ 	struct work_struct negotiate_entry_work;
+ 	unsigned int usb_safe_current_ma;
++	/* The last limit came from a configured gadget on a standard port */
++	bool usb_config_limited;
++	/* Protects pm_suspending against the USB PHY notifier */
++	spinlock_t pm_lock;
++	bool pm_suspending;
+ 
+ 	enum fusb303b_portrole_try porttry_stored;
+ 	enum fusb303b_portrole_type porttype_stored;
+@@ -244,6 +249,7 @@
+ 					     negotiate_work);
+ 	unsigned int mA = chip->usb_safe_current_ma;
+ 	enum typec_pwr_opmode mode;
++	bool config_limited = false;
+ 	bool cable_issue;
+ 	u32 status, type;
+ 	int ret;
+@@ -275,6 +281,7 @@
+ 	switch (chip->usbphy->otg->gadget->state) {
+ 	case USB_STATE_CONFIGURED:
+ 		mA = 500;
++		config_limited = true;
+ 		break;
+ 	case USB_STATE_ADDRESS:
+ 		goto skip_typec;
+@@ -327,6 +334,13 @@
+ 		dev_warn(chip->dev, "Current reduced to 500mA due to bad cable\n");
+ 		mA = 500;
+ 	}
++
++	/*
++	 * 500mA from a standard port is allowed only while the gadget is
++	 * configured. Type-C current and the BC1.2 charging ports do not
++	 * depend on the USB state.
++	 */
++	WRITE_ONCE(chip->usb_config_limited, config_limited && mA == 500);
+ 
+ 	dev_info(chip->dev, "Adjusting USB current to %dmA\n", mA);
+ 	fusb303b_set_charging_current(chip, mA);
+@@ -592,8 +606,22 @@
+ 			       void *priv)
+ {
+ 	struct fusb303b *chip = container_of(nb, struct fusb303b, usbphy_nb);
++	unsigned long flags;
+ 
+-	fusb303b_queue_charging_negotiation(chip);
++	/*
++	 * During a system sleep transition the USB controller takes the
++	 * gadget off the bus and reports a 0mA budget. That describes the
++	 * controller, not the cable: acting on it drops the input limit to
++	 * the safe current, and fusb303b_suspend() then cancels the port
++	 * read that would restore it, so the whole sleep charges at the safe
++	 * current. Only a limit that depends on the gadget being configured
++	 * follows the controller down. Cable changes still raise the
++	 * interrupt, and fusb303b_complete() reads the port once afterwards.
++	 */
++	spin_lock_irqsave(&chip->pm_lock, flags);
++	if (!chip->pm_suspending || READ_ONCE(chip->usb_config_limited))
++		fusb303b_queue_charging_negotiation(chip);
++	spin_unlock_irqrestore(&chip->pm_lock, flags);
+ 
+ 	return NOTIFY_OK;
+ }
+@@ -615,6 +643,7 @@
+ 		return -ENOMEM;
+ 
+ 	chip->dev = &client->dev;
++	spin_lock_init(&chip->pm_lock);
+ 
+ 	if (of_property_read_u32(chip->dev->of_node,
+ 				 "usb-safe-current-ma",
+@@ -774,12 +803,33 @@
+ 
+ 	typec_unregister_port(chip->port);
+ 	usb_role_switch_put(chip->role_sw);
++}
++
++static int __maybe_unused fusb303b_prepare(struct device *dev)
++{
++	struct fusb303b *chip = dev_get_drvdata(dev);
++	unsigned long flags;
++
++	spin_lock_irqsave(&chip->pm_lock, flags);
++	chip->pm_suspending = true;
++	spin_unlock_irqrestore(&chip->pm_lock, flags);
++
++	/*
++	 * Finish a negotiation already under way, so that its port read is
++	 * not cancelled by fusb303b_suspend() with the limit still at the
++	 * safe current.
++	 */
++	flush_work(&chip->negotiate_entry_work);
++	flush_delayed_work(&chip->negotiate_work);
++
++	return 0;
+ }
+ 
+ static int __maybe_unused fusb303b_suspend(struct device *dev)
+ {
+ 	struct i2c_client *client = to_i2c_client(dev);
+ 	struct fusb303b *chip = i2c_get_clientdata(client);
++	bool pending;
+ 
+ 	if (device_may_wakeup(dev))
+ 		enable_irq_wake(client->irq);
+@@ -787,9 +837,18 @@
+ 	disable_irq(client->irq);
+ 	chip->irq_disabled_by_pm = true;
+ 
+-	cancel_work_sync(&chip->negotiate_entry_work);
+-	cancel_delayed_work_sync(&chip->negotiate_work);
++	pending = cancel_work_sync(&chip->negotiate_entry_work);
++	pending |= cancel_delayed_work_sync(&chip->negotiate_work);
+ 
++	/*
++	 * A negotiation still pending here was queued after
++	 * fusb303b_prepare(), by a cable change or by a notice for a limit
++	 * that needs a configured gadget. Apply the safe current it would
++	 * have set first, rather than keep the previous limit asleep.
++	 */
++	if (pending)
++		fusb303b_set_charging_current(chip, chip->usb_safe_current_ma);
++
+ 	return 0;
+ }
+ 
+@@ -811,7 +870,21 @@
+ {
+ 	struct i2c_client *client = to_i2c_client(dev);
+ 	struct fusb303b *chip = dev_get_drvdata(dev);
++	unsigned long flags;
+ 
++	spin_lock_irqsave(&chip->pm_lock, flags);
++	chip->pm_suspending = false;
++	spin_unlock_irqrestore(&chip->pm_lock, flags);
++
++	/*
++	 * USB PHY notices were ignored since fusb303b_prepare(): read the
++	 * port once the controller is back. This keeps the present limit
++	 * until then; a cable change while asleep raises the interrupt and
++	 * takes the full path through the safe current.
++	 */
++	schedule_delayed_work(&chip->negotiate_work,
++			      msecs_to_jiffies(USB_DEBOUNCE_DURATION_MS));
++
+ 	if (!chip->irq_disabled_by_pm)
+ 		return;
+ 
+@@ -823,6 +896,7 @@
+ }
+ 
+ static const struct dev_pm_ops fusb303b_pm_ops = {
++	.prepare = fusb303b_prepare,
+ 	.complete = fusb303b_complete,
+ 	SET_SYSTEM_SLEEP_PM_OPS(fusb303b_suspend, NULL)
+ };

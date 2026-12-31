@@ -38,6 +38,8 @@ GPL-2.0-only for everything that becomes part of the kernel (patches, config fra
 | `initramfs/test-init-host.sh`, `initramfs/mutants.sh` | `/init` as PID 1 in a PID and mount namespace on a Linux host (plain, encrypted, every refusal), and the mutants that prove the test can fail | docs/testing.md section 8 |
 | `dts/omarkable-gpu.dtsi`, `dts/omarkable-vpu-probe.dtsi` | the two device-tree variants, compiled on top of every board revision | README |
 | `patches/` | `NNNN-subsystem-what.patch`, applied in name order with `patch -p1 --forward` | README, "What it builds" |
+| `tests/fusb303b-pm/` | the host test of `patches/0010`: `run.sh FILE` compiles a `fusb303b.c` unchanged against `kshim.h` (a simulated workqueue on a virtual clock, the interrupt, a fake regmap and the charger) and runs `harness.c`'s sleep cases; any host with `cc` | docs/testing.md section 12 |
+| `tests/max77963-behaviour/` | the host test of `patches/0011`: `run.sh FILE` compiles a `max77963-charger.c` unchanged against `kshim.h` (a fake regmap, mutexes that record their holder), probes it and runs `harness.c`'s cases under a model of the power_supply sysfs and uevent code and fusb303b's VBUS switch; any host with `cc` | docs/testing.md section 13 |
 | `tools/make-its.sh` | the FIT layout reMarkable's U-Boot expects | none |
 | `tools/initramfs-check.py` | reads the initramfs out of the built `Image` (`__irf_start` to `__irf_end`) and checks `/init` and the members against the build's files; `build.sh kernel` runs it | none |
 | `tools/kcrc.py`, `tools/modcrc.py`, `tools/stock-abi.sh` | the stock kernel's symbol CRCs, fitting modules to them, reading them from a tablet (read-only) | README, "Building" |
@@ -54,6 +56,18 @@ Checks that run on any host, Mac included (expected: no output from `shellcheck`
 shellcheck -S warning build.sh fetch.sh tools/*.sh initramfs/*.sh
 bash -n build.sh fetch.sh tools/*.sh initramfs/*.sh && echo bash-n OK
 python3 -m py_compile tools/kcrc.py tools/modcrc.py tools/initramfs-check.py && echo py OK
+```
+
+The FUSB303B driver across a system sleep, on any host with a C compiler, against reMarkable's file from the pinned tarball with `patches/0010` applied (expected: `RESULT checks=46 failures=0`; reMarkable's file unpatched fails 9 cases):
+
+```sh
+bash tests/fusb303b-pm/run.sh PATH/TO/drivers/usb/typec/fusb303b.c
+```
+
+The MAX77963 charge behaviour, the same way, with `patches/0011` applied (expected: `RESULT checks=52 failures=0`; reMarkable's file unpatched fails 32 of 44 checks):
+
+```sh
+bash tests/max77963-behaviour/run.sh PATH/TO/drivers/power/supply/max77963-charger.c
 ```
 
 The initramfs program on a Linux host (sudo, gcc with a static libc, mkfs.ext4, losetup, dmsetup, unshare; expected: `RESULT pass=15 fail=0`, then every mutant `KILLED` and `survived=0 errors=0`):

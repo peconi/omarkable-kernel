@@ -656,3 +656,29 @@ Why: reMarkable's driver let any TCP frame wake the sleeping tablet; the Signal 
 
 Results 2026-12-29 (the plan armed `rootb_errcnt=2`; executed 23:35:53 EST, SSH back after 30 s, `boot-ok: root_b acknowledged` 23:36:27 at the first attempt, counter 0, `slot_kernel_tag=v6.12.49-omk7`, `slot_kernel_check=ok`, `/proc/version` names GCC 16.1.1; Wi-Fi connected, Bluetooth off as found, `/dev/fuse` present).
 
+## 12. The charger limit through a sleep (`patches/0010`, `v6.12.49-omk8`)
+
+Why: with the USB gadget bound, a system suspend on a charger left the max77963 input limit (`current_max` of `max77963-charger`, the live CHGIN_ILIM register) at fusb303b's safe current, 50 mA, for the whole sleep. The test, in full mode on `root_b` from omk7, on a wall charger (battery under 85 %, front light 0, an agent wake lock held while measuring, reached over Wi-Fi because the USB link drops at the sleep):
+
+1. Before, on omk7, the kernel log as the reading (1 s into a 2 s sleep cannot be read): `echo 1 > /sys/power/pm_print_times`, `dmesg -C`, an RTC alarm 2 s out, `echo mem > /sys/power/state`, then `current_max` every 0.05 s for 2 s and `dmesg | grep -E 'PM: suspend (entry|exit)|non-boot|fusb303b|ci_hdrc'`. Expected on omk7: `fusb303b ... Adjusting USB current to 50mA` before `Disabling non-boot CPUs`; the `pm_print_times` lines show which of fusb303b and `ci_hdrc.0` suspends first. Also note the charger class once (`dmesg | grep -E 'dedicated power supply|fusb303b'`; `udevadm monitor --kernel --property` during a replug: `USB_CHARGER_TYPE`): on a charger whose D+/D- are open ("dedicated power supply") the disconnect notifies nothing and neither the bug nor the fix shows.
+2. The release set from docs/build-log.md build 9 into `/var/lib/omarkable/kernel/v6.12.49-omk8/` (`sha256sum -c` OK), omk7's kept in `.../v6.12.49-omk7`; the slot's pin by hand (the omk8 pin, the old one kept as `kernel-pin.env.omk7`); `omarkable-kernel set omarkable`, its plan id and `KERNEL root_b`, from a transient unit.
+3. After the start: `uname -r`, the counter, the acknowledgement, `modinfo -F srcversion fusb303b` against omk7's; then step 1 again. Expected on omk8: no `Adjusting USB current to 50mA` line before `Disabling non-boot CPUs`, `current_max` 3075000 from the first sample on, one 50 mA dip of about one second after the thaw (the controller's second VBUS session) and none before it.
+4. The long sleep: 20 minutes on an RTC wake with the charge counter before and after (omarkable's chargesleep runbook): several hundred mAh into the pack instead of about 6.6 mAh.
+5. Regression: unplugged sleep (the limit after the wake 50 mA, as before), a computer's USB-A port (500 mA awake, 50 mA asleep as before, 500 mA again after the wake, SSH over USB back), the USB network, Wi-Fi, a magic-packet wake, kernel warnings against omk7's start.
+
+Back to omk7: `cp -p /usr/lib/omarkable/full/kernel-pin.env.omk7 /usr/lib/omarkable/full/kernel-pin.env`, then `omarkable-kernel set omarkable` (plan, then `--execute`) with the files in `/var/lib/omarkable/kernel/v6.12.49-omk7`. A start that fails falls back to the reMarkable OS by the armed counter.
+
+## 13. Buck only on a charger (`patches/0011`, `v6.12.49-omk8`)
+
+Why: a charge limit (omarkable's Battery care, Limit 80 or 90 %) could only stop charging with `charger_mode` Off, which also turns the IC's DC-DC off, so the battery ran the tablet on the charger and cycled about 5 points an hour awake. With the patch, `charge_behaviour` `inhibit-charge` (MODE 0x4) keeps the DC-DC on: the charger runs the tablet and the battery current is about 0. The test, in full mode on `root_b` with omk8 (section 12 step 2 installs it), on a wall charger, battery under 95 %:
+
+1. `cat /sys/class/power_supply/max77963-charger/charge_behaviour`: `[auto] inhibit-charge force-discharge`.
+2. As root, `echo inhibit-charge > .../charge_behaviour`; read it back (`auto [inhibit-charge] force-discharge`); `charger_mode` reads `No data available`; `online` 1; the gauge's `current_now` about 0 (a few mA either way) over a minute, the charger's `current_now` (ICHGIN) about the tablet's draw. Then `echo auto > .../charge_behaviour`: charging again.
+3. Unplug while held: no reset (`uptime` continues, no `SYSUVLO` or brown-out line in `dmesg`), the battery runs the tablet; replug: `charge_behaviour` reads `[auto]` (fusb303b wrote Charger at the detach).
+4. With the product's Battery care on Limit 80 % above 80 %: the hold uses `inhibit-charge` (journal of `omarkable-marker`), the gauge current about 0 for 10 minutes instead of about -300 mA.
+5. A USB accessory in host role (OTG): `charger_mode` reads `OTG Supply`, `echo inhibit-charge > .../charge_behaviour` fails with `Device or resource busy` and the accessory keeps its power.
+
+Back to omk7 as in section 12.
+
+Results 2026-12-31 (sections 12 and 13): step 2 of section 12 done on the owner's tablet (staged, `sha256sum -c` OK, the plan armed `rootb_errcnt=2`, `boot-ok: root_b acknowledged` at the first attempt, counter 0, `slot_kernel_tag=v6.12.49-omk8`, module hashes as built); section 13 step 1 reads `[auto] inhibit-charge force-discharge`. No charger was connected: the charger steps (section 12 steps 1, 3 to 5; section 13 steps 2 to 5) are still to run.
+

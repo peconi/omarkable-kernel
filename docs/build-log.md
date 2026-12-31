@@ -251,3 +251,33 @@ From `wip/omk7` ec15179 (patch 0009 only; config unchanged) on the native arm64 
 - The three changed objects were compile-checked first with build 7's own compiler commands on scratch copies (no file of the shared tree changed).
 - Booted on the tablet with one armed attempt (docs/testing.md section 11). Released as `v6.12.49-omk7` on 2026-12-30: this release set, unchanged.
 
+## 2026-12-30: build 9, the charger limit through a sleep (`patches/0010`, draft `v6.12.49-omk8`, superseded by build 10)
+
+From `wip/omk8` 43d705e (patch 0010 only; config unchanged) on the native arm64 build host as build 8: `CROSS_COMPILE=/usr/bin/ ./build.sh`, its own `W` (`kernel-work-omk8`, the source tarball hard-linked from build 8's download) and `OUT`, `JOBS` 8, `NICE` 19, GCC 16.1.1, GNU ld 2.46.0, 03:08:32 to 03:19:51 UTC (11 min 19 s), no compiler warning. `scripts/checkpatch.pl --strict` on the patch: no error, warning or check.
+
+| Artifact | sha256 | Bytes |
+| --- | --- | --- |
+| `fitImage` | `686ee981c86a807f788243349c94b75f2c6b7646838be2414289a26a275d76c6` (omk6's and omk7's bytes) | 14001632 |
+| `fitImage-gpu` | `fc00947922e8f7e83e8279dc3e956a7b2f9e2e38e8cd9e592581398eb095d090` (the same) | 14000280 |
+| `modules-6.12.49-omarkable-3.29.1.0.tar.gz` | `f90b6c73f03c62846337f14ab5c12ea2bc1c2cb80c7140b510d873df347c56f4` | 3896676 |
+| `omk-cryptinit` | `e3226b7f96efa6e2f008464f0e227b376b450925d6e23dd6e45fa3e282e33c32` (the same) | 603552 |
+| `config-6.12.49-omarkable-3.29.1.0` | `36c27ea968ff57870d71e5418f2f7152772802cddc1b0247080be592e553b18d` (the same) | 161569 |
+| `build-info.txt` | `70f2435e7e56f14a26cf00ba82c5b1bc92e9edf19467acd5a3475d648c9a54f2` | 1469 |
+| `SHA256SUMS` (the build's, with DTBs and `fitImage-vpu-probe`) | `100408f969952fc6b849c2afbef579391879ea17b39ac6f7b399fdbe70202da0` | |
+| `SHA256SUMS` (release set as for omk7: the six files above, the stock-modules set `684681b6af3f...` and its manifest `f83d9a76ce89...` carried over) | `5abcf363dd5356018672b4468b3cf4f1a0424d5dbf66835dd6bfc7e130b68ce2` | 744 |
+
+- The FUSB303B driver is a module (`CONFIG_TYPEC_FUSB303B=m`), so the kernel images, all 12 DTBs, `omk-cryptinit` and the config are omk7's bytes; in the modules tarball only `kernel/drivers/usb/typec/fusb303b.ko.zst` differs.
+- Reproducible: an earlier build of the same patch code (090d2ed, the commit message then shorter; 02:54:03 to 03:05:22 UTC, its own clean work directory) gave the same modules tarball byte for byte.
+- `tests/fusb303b-pm/run.sh` on reMarkable's `fusb303b.c` from the pinned tarball: 9 of 18 cases fail; with the patch: none; 10 mutants of the patch each fail at least one case.
+- Not yet on a tablet (docs/testing.md section 12).
+
+## 2026-12-31: build 10, the buck-only mode on a charger (`patches/0011`, released as `v6.12.49-omk8`)
+
+From `wip/omk8` b6a6b64 (patches 0010 and 0011; config unchanged) on the native arm64 build host as build 9: `CROSS_COMPILE=/usr/bin/ ./build.sh`, its own `W` (`kernel-work-omk8c`, the source tarball hard-linked from build 9's download) and `OUT`, `JOBS` 8, `NICE` 19, GCC 16.1.1, GNU ld 2.46.0, 05:12:18 to 05:23:32 UTC (11 min 14 s), no compiler warning. `scripts/checkpatch.pl --strict --no-signoff` on the patch: no error, warning or check.
+
+- Only `kernel/drivers/power/supply/max77963-charger.ko.zst` differs from build 9 (`diff -r` of the two module trees); `fitImage`, `fitImage-gpu`, `fitImage-vpu-probe`, `omk-cryptinit`, the config and all 12 DTBs are build 9's bytes (and so build 8's).
+- `modules-6.12.49-omarkable-3.29.1.0.tar.gz` ff00aa509cc5f229b7a92059fbe574580f77b4460c99692473f4a1169dd57a3b (3898076 bytes); `max77963-charger.ko.zst` 79c4ab858739bd6f7d92c0d2cadb4ba5c528bf35d472b67f43e83aa3acdee33c; `fusb303b.ko.zst` 829e49998611611fa8e35eebbb6c6e38dbde108afff2d7128a9cb7c35978d10b (build 9's).
+- Reproducible: a build of 7bacc98 (the same driver code, one comment before b6a6b64's change) gave the same modules tarball byte for byte.
+- The release set (build 9's nine files with this build's modules tarball and `build-info.txt`; the stock-modules set carried over): `SHA256SUMS` 2fed7befa4a1c33a0c1176d123959118e9b18ec95583cdb5be79da3b79bfcf81.
+- Host test: `tests/max77963-behaviour` on reMarkable's file `RESULT checks=44 failures=32`, with the patch `checks=52 failures=0`, 13 of 13 mutants fail it. Device test: docs/testing.md section 13 (not run yet).
+- Booted on the owner's tablet on 2026-12-31 with omarkable's pin and one armed attempt: `boot-ok: root_b acknowledged`, `slot_kernel_tag=v6.12.49-omk8`, `slot_kernel_check=ok`, both module hashes as above, `charge_behaviour` lists `inhibit-charge`; the same day on battery a sleep and a magic-packet wake (`hs_wakeup_reason = MAGIC PATTERN`). Released as `v6.12.49-omk8` on 2026-12-31: this release set, unchanged. The charger steps of docs/testing.md sections 12 and 13 are still to run.

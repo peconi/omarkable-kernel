@@ -1,0 +1,234 @@
+From: omarkable contributors <59170+peconi@users.noreply.github.com>
+Subject: [PATCH 11/11] power: supply: max77963: the buck-only mode as charge_behaviour inhibit-charge
+
+The MAX77963's CHG_CNFG_00.MODE has three input-side settings (datasheet
+19-101563 Rev 0, register map and "Power States"): 0x5 charger and DC-DC
+on, 0x4 DC-DC on and charger off ("NO CHARGE": a valid input powers the
+system through the DC-DC and the battery is disconnected, QBAT off, while
+the system load is below what the input can supply) and 0x0 both off (the
+battery powers the system). The driver's charger_mode maps 0x5 (Charger),
+0xA (OTG Supply) and 0x0-0x3 (Off), but not 0x4, which reads back as
+"Unknown charger mode" with an undefined value. Userspace that wants to
+hold a battery below full on a charger (a charge limit) can only use Off,
+which drains the battery while the charger is plugged in.
+
+Expose the standard power_supply property charge_behaviour on
+max77963-charger:
+
+  auto             MODE 0x5 (also reads 0x6 and 0x7, the same mode)
+  inhibit-charge   MODE 0x4, "do not charge while AC is attached"
+  force-discharge  MODE 0x0 (also reads 0x1-0x3), the same as Off
+
+The core already shows and parses the property (desc->charge_behaviours,
+power_supply_charge_behaviour_show()), so nothing outside this driver
+changes. A write is refused with -EBUSY while the IC sources an OTG
+supply (or MODE holds a reserved value): charger_mode, which fusb303b
+drives for the host role, owns that switch, and a write here would cut
+the accessory's power. The read in OTG returns -ENODATA, which the
+uevent skips. A new mode_lock serialises the read and the write with
+charger_mode's writes, so a host-role attach cannot be undone in between.
+
+charger_mode itself has no name for 0x4 (its text table is in the core);
+reading it in that mode now returns -ENODATA instead of logging an error
+and leaving the value undefined, and the uevent skips it, as it does for
+any property without data. A reserved MODE value (0x8, 0x9, 0xB-0xF)
+still logs the error and now returns -ENODATA too, instead of the same
+undefined value.
+
+Safe in both directions, from the datasheet: the IC leaves the NO CHARGE
+state for BATTERY-ONLY in any MODE when the input goes away (QBAT on), and
+when the system needs more than the input supplies the battery
+supplements it in every mode. 0x4 is also the documented way to power up
+with charging disabled. With the input present, 0x4 regulates SYS as the
+charger already does in its Done state with MODE 0x5. Nothing else in the
+driver changes: probe still starts in MODE 0x5, shutdown still forces 0x5
+for the power-off charge, an O-type reset (thermal shutdown, SYS UVLO)
+puts the IC's default 0x5 back, and fusb303b's write of Charger at every
+detach ends a hold, so after an unplug the next plug charges until
+userspace decides again. status still reports what CHG_DTLS says
+(0x08, charger off: Discharging), as it does for Off.
+
+omarkable: tested on the host with tests/max77963-behaviour (the driver
+source probed on a fake regmap, under a model of this kernel's
+power_supply sysfs and uevent code and fusb303b's VBUS switch).
+reMarkable's driver fails 32 of 44 checks (no charge_behaviour, and
+charger_mode at 0x4 reads an undefined value with an error logged); with
+this patch all 52 pass, and each of 13 mutants of it fails at least one.
+
+SPDX-License-Identifier: GPL-2.0-only
+---
+--- a/drivers/power/supply/max77963-charger.c
++++ b/drivers/power/supply/max77963-charger.c
+@@ -173,6 +173,7 @@
+ enum max77963_mode {
+ 	MODE_ALL_OFF		= 0x0,
+ 	MODE_ALL_OFF_END	= 0x3,
++	MODE_BUCK		= 0x4,
+ 	MODE_CHARGER_BUCK	= 0x5,
+ 	MODE_CHARGER_BUCK_END	= 0x7,
+ 	MODE_OTG_BUCK_BOOST	= 0xA,
+@@ -262,6 +263,7 @@
+ 	struct gpio_desc *inokb;
+ 	struct completion adc_done;
+ 	struct mutex lock;
++	struct mutex mode_lock;		/* CHG_CNFG_00.MODE changes */
+ 
+ 	struct thermal_opp thermal_opp_table[MAX77963_BAT_THERMAL_STATE_HOT + 1];
+ 	struct thermal_zone_device *tzd;
+@@ -421,6 +423,7 @@
+ 	POWER_SUPPLY_PROP_CURRENT_MAX,
+ 	POWER_SUPPLY_PROP_CURRENT_NOW,
+ 	POWER_SUPPLY_PROP_CHARGER_MODE,
++	POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
+ };
+ 
+ static enum power_supply_property max77963_bat_props[] = {
+@@ -864,7 +867,11 @@
+ 	if (ret)
+ 		return ret;
+ 
+-	return regmap_field_write(priv->rfield[MODE], modeval);
++	mutex_lock(&priv->mode_lock);
++	ret = regmap_field_write(priv->rfield[MODE], modeval);
++	mutex_unlock(&priv->mode_lock);
++
++	return ret;
+ }
+ 
+ static int max77963_get_charger_mode(struct max77963 *priv, int *val)
+@@ -880,6 +887,9 @@
+ 	case MODE_ALL_OFF ... MODE_ALL_OFF_END:
+ 		*val = POWER_SUPPLY_MODE_ALL_OFF;
+ 		break;
++	case MODE_BUCK:
++		/* No charger_mode name for it: charge_behaviour reports it */
++		return -ENODATA;
+ 	case MODE_CHARGER_BUCK ... MODE_CHARGER_BUCK_END:
+ 		*val = POWER_SUPPLY_MODE_CHARGER;
+ 		break;
+@@ -887,10 +897,79 @@
+ 		*val = POWER_SUPPLY_MODE_OTG_SUPPLY;
+ 		break;
+ 	default:
++		/* A reserved value: no mode to report */
+ 		dev_err(priv->dev, "Unknown charger mode 0%x\n", regval);
++		return -ENODATA;
++	}
++
++	return ret;
++}
++
++/*
++ * charge_behaviour on a valid input (CHG_CNFG_00.MODE):
++ *   auto            0x5  DC-DC on, charger on
++ *   inhibit-charge  0x4  DC-DC on, charger off: the input runs the system
++ *                        and the battery is disconnected (QBAT off); it
++ *                        only supplements a load above the input limit
++ *   force-discharge 0x0  DC-DC off: the battery runs the system
++ * Without a valid input the IC runs the system from the battery in every
++ * mode, so the setting only takes effect while an input is present.
++ */
++static int max77963_get_charge_behaviour(struct max77963 *priv, int *val)
++{
++	u32 regval;
++	int ret;
++
++	ret = regmap_field_read(priv->rfield[MODE], &regval);
++	if (ret)
++		return ret;
++
++	switch (regval) {
++	case MODE_ALL_OFF ... MODE_ALL_OFF_END:
++		*val = POWER_SUPPLY_CHARGE_BEHAVIOUR_FORCE_DISCHARGE;
++		break;
++	case MODE_BUCK:
++		*val = POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE;
++		break;
++	case MODE_CHARGER_BUCK ... MODE_CHARGER_BUCK_END:
++		*val = POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO;
+ 		break;
++	default:
++		/* OTG supply or a reserved value: no behaviour to report */
++		return -ENODATA;
+ 	}
+ 
++	return 0;
++}
++
++static int max77963_set_charge_behaviour(struct max77963 *priv, int val)
++{
++	u32 modeval, regval;
++	int ret;
++
++	switch (val) {
++	case POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO:
++		modeval = MODE_CHARGER_BUCK;
++		break;
++	case POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE:
++		modeval = MODE_BUCK;
++		break;
++	case POWER_SUPPLY_CHARGE_BEHAVIOUR_FORCE_DISCHARGE:
++		modeval = MODE_ALL_OFF;
++		break;
++	default:
++		return -EINVAL;
++	}
++
++	mutex_lock(&priv->mode_lock);
++	ret = regmap_field_read(priv->rfield[MODE], &regval);
++	/* Never end an OTG supply: charger_mode owns that switch */
++	if (!ret && regval > MODE_CHARGER_BUCK_END)
++		ret = -EBUSY;
++	if (!ret)
++		ret = regmap_field_write(priv->rfield[MODE], modeval);
++	mutex_unlock(&priv->mode_lock);
++
+ 	return ret;
+ }
+ 
+@@ -917,6 +996,9 @@
+ 	case POWER_SUPPLY_PROP_CHARGER_MODE:
+ 		ret = max77963_get_charger_mode(priv, &val->intval);
+ 		break;
++	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
++		ret = max77963_get_charge_behaviour(priv, &val->intval);
++		break;
+ 	case POWER_SUPPLY_PROP_CURRENT_MAX:
+ 		ret = max77963_get_chgin_current_limit(priv, &val->intval);
+ 		break;
+@@ -1077,6 +1159,9 @@
+ 	case POWER_SUPPLY_PROP_CHARGER_MODE:
+ 		ret = max77963_set_charger_mode(priv, val->intval);
+ 		break;
++	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
++		ret = max77963_set_charge_behaviour(priv, val->intval);
++		break;
+ 	case POWER_SUPPLY_PROP_CURRENT_MAX:
+ 		ret = max77963_set_chgin_current_limit(priv, val->intval);
+ 		break;
+@@ -1093,6 +1178,7 @@
+ 	switch (psp) {
+ 	case POWER_SUPPLY_PROP_CURRENT_MAX:
+ 	case POWER_SUPPLY_PROP_CHARGER_MODE:
++	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
+ 		return 1;
+ 	default:
+ 		return 0;
+@@ -1125,6 +1211,9 @@
+ 	.get_property = max77963_get_property,
+ 	.set_property = max77963_set_property,
+ 	.property_is_writeable = max77963_property_is_writeable,
++	.charge_behaviours = BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO) |
++			     BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE) |
++			     BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_FORCE_DISCHARGE),
+ };
+ 
+ static const struct power_supply_desc max77963_bat_desc = {
+@@ -1912,6 +2001,7 @@
+ 		return -ENOMEM;
+ 
+ 	mutex_init(&priv->lock);
++	mutex_init(&priv->mode_lock);
+ 
+ 	priv->dev = &i2c->dev;
+ 	i2c_set_clientdata(i2c, priv);
